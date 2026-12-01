@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""KDA entries: one per op (decode, prefill, mono decode), each reads its shape from the tensors and routes to the
-shape package (``_ROUTES`` of each module); an uncovered call gets a reason from ``*_blocker``."""
+"""KDA entries: one per op (decode, prefill, verify, mono decode), each reads its shape from the tensors and routes to
+the shape package (``_ROUTES`` of each module); an uncovered call gets a reason from ``*_blocker``."""
 
 from .decode import (
     kda_decode_fb_gate_spec,
@@ -27,6 +27,12 @@ from .prefill import (
     kda_prefill_shapes,
     kda_prefill_unsupported_reason,
 )
+from .verify import (
+    kda_verify_rmsnorm,
+    kda_verify_rmsnorm_blocker,
+    kda_verify_rmsnorm_shapes,
+    kda_verify_rmsnorm_unsupported_reason,
+)
 
 __all__ = [
     "available",
@@ -42,5 +48,8 @@ __all__ = [
     "kda_prefill_blocker",
     "kda_prefill_chunk_table",
     "kda_prefill_shapes",
+    "kda_verify_rmsnorm",
+    "kda_verify_rmsnorm_blocker",
+    "kda_verify_rmsnorm_shapes",
     "prepare_kda_mono_workspace",
 ]
