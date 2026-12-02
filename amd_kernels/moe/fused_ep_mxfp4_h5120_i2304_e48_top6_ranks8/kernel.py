@@ -20,7 +20,7 @@ waves quantize and push rows; a workgroup with more than 10 tokens loops over ch
 rank's arrival flag into every rank's control words (a two-level local ticket, no remote atomic contention). All ``nw`` workgroups then wait for the flags of all ranks, scan
 the experts' row counts into a block table (blocks of ``bm`` rows of one expert) in LDS and pop work items: GEMM1
 tiles block-major, then GEMM2 tiles block-major (a GEMM2 tile waits for its block's GEMM1 tiles, its weight loads are
-in flight meanwhile); above the default capacity the GEMM2 tiles of a block follow the GEMM1 tiles of the block
+in flight meanwhile); in the 128-row tier above the default capacity the GEMM2 tiles of a block follow the GEMM1 tiles of the block
 ``G2_LAG`` later, so the GEMM2 returns over xGMI overlap GEMM1 compute instead of trailing it. The first ``nw`` items come from one queue per XCD, the rest from one global queue, so a started
 workgroup never waits for an item no running workgroup can take. A GEMM2 tile stages its route-weighted bf16 rows in
 LDS and stores them in 16-byte write-through stores into the token owner's inbox; the last block adds 1 to this rank's
@@ -53,7 +53,7 @@ SC1 = 16  # cache policy bit: device-scope (write-through) stores
 SYS = 0x11  # sc0 | sc1: system-coherent loads / write-through stores
 READY_STRIDE = 256  # bytes between two blocks' counters (ready count, then consumer count)
 TRACE = False  # True: phase timestamps of every workgroup (benchmark_timeline.py sets it before the first compile)
-G2_LAG = 32  # above the default capacity: blocks a GEMM2 tile trails its GEMM1 in the work order (0: all GEMM1 first)
+G2_LAG = 32  # 128-row tier above the default capacity: blocks a GEMM2 tile trails its GEMM1 in the work order (0: all GEMM1 first)
 TRACE_WORDS = 32  # i32 words per workgroup, from word 4096 of the local state: 16 i64 timestamps and sums
 CNT_STRIDE = 256  # bytes between two expert counters: one remote atomic stream per memory channel
 CTL_CNT = 0  # control words (uncached memory the peers write): per call parity 64 expert counters,
@@ -975,11 +975,12 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv, tm=tm)
     c2 = H // tn2
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, tm=tm)
-    rgroups = nt // REDUCE_THREADS if tm > TM else 1  # reduce items per workgroup pass (3 at 8 waves)
+    large = tm > TM and bm >= 128  # the 128-row tier of a large capacity (above 448 tokens): the large-M work order
+    rgroups = nt // REDUCE_THREADS if large else 1  # reduce items per workgroup pass (3 at 8 waves)
     red = _reduce_tile(world=world, epr=epr, tm=tm, add_shared=add_shared, grouped=rgroups > 1)
     layout = pool_layout(world, epr, tm)
     lds = max(lds1, lds2)
-    lag = G2_LAG if tm > TM else 0
+    lag = G2_LAG if large else 0
     name = (f"moe_fused_ep{world}x{epr}_a8w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in") + ("" if tm == TM else f"_tm{tm}")
             + (f"_lag{lag}" if lag else "") + (f"_rg{rgroups}" if rgroups > 1 else "") + ("_sh" if add_shared else ""))
