@@ -718,25 +718,27 @@ def _gemm2_tile(*, world, epr, tn, bm, pf, nbuf, signal, hot, nwv, tm=TM):
 
 
 REDUCE_SPLIT = 4  # workgroups per token in the combine: one 8-column chunk per thread, 160 threads
+REDUCE_THREADS = H // 8 // REDUCE_SPLIT
 
 
 @functools.cache
-def _reduce_tile(*, world, epr, tm=TM, add_shared=False):
+def _reduce_tile(*, world, epr, tm=TM, add_shared=False, grouped=False):
     """The combine body ``tile(token, split, TID, slots, OUT, m, SH)``: columns ``split * 1280`` .. of the bf16 inbox
     rows of ``token`` summed in slot order in FP32 and rounded once to ``OUT[token]``; a slot whose expert id is
     outside [0, epr * world) counts as zero. ``add_shared``: ``SH`` is a bf16 ``[m, 5120]`` addend (the shared expert's
     output); the rounded routed sum plus it is rounded again, so the result equals ``bf16(routed) + SH`` of the
-    staged path bit for bit (``SH`` is unused, any tensor, otherwise)."""
+    staged path bit for bit (``SH`` is unused, any tensor, otherwise). ``grouped``: the tile also takes the thread's
+    index within its group of ``REDUCE_THREADS`` and a liveness mask, so one workgroup reduces several items at once."""
     cols = 8  # bf16 per thread
     per = H // cols // REDUCE_SPLIT  # chunks per split
 
-    @flyc.jit
-    def tile(token, split, TID, slots, OUT, m, SH):
-        tx = fx.thread_idx.x
+    def body(token, split, TID, slots, OUT, m, SH, tx, live):
         sr = buffer_ops.create_buffer_resource_from_addr(slots, num_records_bytes=tm * TOPK * H * 2)
         outr = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=m * H * 2)
         c = split * per + tx
         ok = tx < per
+        if const_expr(grouped):
+            ok = ok & live
         raw = []
         for s in range_constexpr(TOPK):
             e_s = fx.Int32(TID[token * TOPK + s])
@@ -763,6 +765,15 @@ def _reduce_tile(*, world, epr, tm=TM, add_shared=False):
                 summed.append(Vec.from_elements([lo, hi], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0])
             packed = summed
         buffer_ops.buffer_store(Vec.from_elements(packed, fx.Int32), outr, (token * H + c * cols) // 2, mask=ok)
+
+    if grouped:
+        @flyc.jit
+        def tile(token, split, TID, slots, OUT, m, SH, tx, live):
+            body(token, split, TID, slots, OUT, m, SH, tx, live)
+    else:
+        @flyc.jit
+        def tile(token, split, TID, slots, OUT, m, SH):
+            body(token, split, TID, slots, OUT, m, SH, fx.thread_idx.x, None)
 
     return tile
 
@@ -964,13 +975,14 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
     g2, lds2 = _gemm2_tile(world=world, epr=epr, tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=c1, hot=hot, nwv=nwv, tm=tm)
     c2 = H // tn2
     dispatch = _dispatch_phase(world=world, epr=epr, nd=nd, nt=nt, quant_in=quant_in, tm=tm)
-    red = _reduce_tile(world=world, epr=epr, tm=tm, add_shared=add_shared)
+    rgroups = nt // REDUCE_THREADS if tm > TM else 1  # reduce items per workgroup pass (3 at 8 waves)
+    red = _reduce_tile(world=world, epr=epr, tm=tm, add_shared=add_shared, grouped=rgroups > 1)
     layout = pool_layout(world, epr, tm)
     lds = max(lds1, lds2)
     lag = G2_LAG if tm > TM else 0
     name = (f"moe_fused_ep{world}x{epr}_a8w4_h5120_i2304_bm{bm}_g1_tn{tn1}_kw{kw}_pf{pf1}_r{nb1}_g2_tn{tn2}_pf{pf2}_r{nb2}"
             f"_nd{nd}_nw{nw}_w{nwv}" + ("" if quant_in else "_fp8in") + ("" if tm == TM else f"_tm{tm}")
-            + (f"_lag{lag}" if lag else "") + ("_sh" if add_shared else ""))
+            + (f"_lag{lag}" if lag else "") + (f"_rg{rgroups}" if rgroups > 1 else "") + ("_sh" if add_shared else ""))
 
     @fx.struct
     class Shared:
@@ -1117,8 +1129,19 @@ def compile_fused(*, world, epr, nd, nw, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, ho
                 got = _load_sys(ctl + CTL_FIN + tx * 64)
         fx.gpu.barrier()
         _trace(loc, bid, 5)
-        for t in range(bid, m * REDUCE_SPLIT, fx.Int32(nw)):
-            red(t // REDUCE_SPLIT, t % REDUCE_SPLIT, TID, pool + layout["slots"], OUT, m, SH if add_shared else TID)
+        if const_expr(rgroups > 1):
+            rg = tx // REDUCE_THREADS
+            rtx = tx - rg * REDUCE_THREADS
+            nred = m * REDUCE_SPLIT
+            for t0 in range(bid * rgroups, nred, fx.Int32(nw * rgroups)):
+                t = t0 + rg
+                live = (t < nred) & (rg < rgroups)
+                t = live.select(t, fx.Int32(0))
+                red(t // REDUCE_SPLIT, t % REDUCE_SPLIT, TID, pool + layout["slots"], OUT, m, SH if add_shared else TID,
+                    rtx, live)
+        else:
+            for t in range(bid, m * REDUCE_SPLIT, fx.Int32(nw)):
+                red(t // REDUCE_SPLIT, t % REDUCE_SPLIT, TID, pool + layout["slots"], OUT, m, SH if add_shared else TID)
         _trace(loc, bid, 6)
 
         fx.gpu.barrier()

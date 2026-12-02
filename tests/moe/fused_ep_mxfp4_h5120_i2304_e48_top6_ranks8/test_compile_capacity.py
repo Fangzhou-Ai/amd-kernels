@@ -61,6 +61,7 @@ def test_variant_compiles(spec, tmp_path):
     assert (f"_tm{spec['tm']}" in name) == (spec["tm"] != 1024)
     assert name.endswith("_sh") == spec.get("add_shared", False)
     assert ("_lag" in name) == (spec["tm"] != 1024)  # the GEMM1/GEMM2 interleaved work order above the default
+    assert ("_rg3" in name) == (spec["tm"] != 1024)  # three reduce items per workgroup pass above the default
     assert f"_nd{128 if spec['tm'] == 1024 else 256}_" in name
 
 
