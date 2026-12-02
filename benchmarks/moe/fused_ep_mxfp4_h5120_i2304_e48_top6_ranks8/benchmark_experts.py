@@ -119,6 +119,8 @@ def main():
     parser.add_argument("--epr", type=int, default=48, help="experts per rank (49: the vLLM EPLB plan)")
     parser.add_argument("--tm", type=int, default=0, help="capacity (tokens per rank); 0: from --tokens")
     parser.add_argument("--stock", action="store_true", help="the installed aiter's staged MegaMoEV2 instead of the fused kernel")
+    parser.add_argument("--stock-cap", type=int, default=0, help="--stock max_tok_per_rank (power of two)")
+    parser.add_argument("--stock-p2p", default="auto", help="--stock return format: auto (fp8 1x32 from 1024) | none (bf16)")
     parser.add_argument("--eager", action="store_true", help="time eager calls instead of CUDA graph replays")
     parser.add_argument("--tile", default="", help="the last tier's tile: bm,kw,pf1,ni,nb1,tn2,pf2,nb2,hot,nwv,nw")
     parser.add_argument("--nd", type=int, default=0, help="dispatch workgroups (default by capacity)")
@@ -137,12 +139,18 @@ def main():
     biggest = max(int(t) for t in args.tokens.split(",") if t)
     tm = args.tm or max(1024, -(-biggest // 256) * 256)
     if args.stock:
+        import mori
         from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 
-        cap = 1 << (max(biggest, 1) - 1).bit_length()  # the bridge's capacity: a power of two
+        # the vLLM all2all manager's setup: MegaMoEV2's workspaces live on the MoRI symmetric heap of the EP group
+        os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", "16G")
+        torch._C._distributed_c10d._register_process_group("mori", dist.group.WORLD)
+        mori.shmem.shmem_torch_process_group_init("mori")
+        # the bridge's capacity: a power of two (serving: next_pow2(max_num_batched_tokens), --stock-cap)
+        cap = args.stock_cap or 1 << (max(biggest, 1) - 1).bit_length()
         ep_stock = MegaMoEV2(rank=rank, world_size=world, model_dim=H, inter_dim=I, experts=EPR * world, topk=TOPK,
                              quant="a8w4", w1=w.w13, w1_scale=w.w13_scale, w2=w.w2, w2_scale=w.w2_scale,
-                             max_tok_per_rank=cap, swiglu_limit=10.0)
+                             max_tok_per_rank=cap, swiglu_limit=10.0, stage2_p2p_quant=args.stock_p2p)
         ep = None
     else:
         if args.tile:  # a sweep point: the tile of every token count above 448 (the last tier and the capacity's)
@@ -207,7 +215,7 @@ def main():
         for r in routes:
             us = [x[0] for x in samples[r]]
             rows_max = graphs[r][2]
-            record = {"tokens": label, "counts": counts, "route": r, "impl": "stock" if args.stock else f"fused_tm{tm}", "tile": args.tile, "nd": args.nd,
+            record = {"tokens": label, "counts": counts, "route": r, "impl": f"stock_cap{cap}_{args.stock_p2p}" if args.stock else f"fused_tm{tm}", "tile": args.tile, "nd": args.nd,
                       "us_max": us, "us_mean": [x[1] for x in samples[r]], "rows_max": rows_max,
                       "ms_per_layer": [round(u / 1000, 3) for u in us],
                       "ns_per_row": [round(u * 1000 / max(rows_max, 1), 1) for u in us]}
