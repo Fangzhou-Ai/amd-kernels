@@ -45,8 +45,8 @@ def worker(rank, world, port, args):
         torch.randint(118, 124, (EPR, 2 * I, H // 32), dtype=torch.uint8, device=dev, generator=g),
         torch.randint(0, 256, (EPR, H, I // 2), dtype=torch.uint8, device=dev, generator=g),
         torch.randint(118, 124, (EPR, H, I // 32), dtype=torch.uint8, device=dev, generator=g))
-    ep = ExpertParallel(rank, world, dist.group.WORLD, dev)
     n = args.tokens
+    ep = ExpertParallel(rank, world, dist.group.WORLD, dev, tm=max(1024, -(-n // 256) * 256))  # capacity above 1024
     ins = []
     for i in range(8):
         ids, tw = routes(n, world, 5 * i + 1000 * rank, dev, args.route)
