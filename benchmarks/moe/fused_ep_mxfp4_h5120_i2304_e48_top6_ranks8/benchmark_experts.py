@@ -124,6 +124,7 @@ def main():
     parser.add_argument("--eager", action="store_true", help="time eager calls instead of CUDA graph replays")
     parser.add_argument("--tile", default="", help="the last tier's tile: bm,kw,pf1,ni,nb1,tn2,pf2,nb2,hot,nwv,nw")
     parser.add_argument("--nd", type=int, default=0, help="dispatch workgroups (default by capacity)")
+    parser.add_argument("--lag", type=int, default=-1, help="kernel.G2_LAG above tm 1024 (-1: the default)")
     parser.add_argument("--dp-hint", action="store_true", help="rows_hint = the largest token count over the ranks")
     args = parser.parse_args()
     global EPR
@@ -135,6 +136,10 @@ def main():
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import ExpertParallel
     from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8.reference import quantize_mxfp8
 
+    if args.lag >= 0:
+        from amd_kernels.moe.fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8 import kernel
+
+        kernel.G2_LAG = args.lag
     w = make_weights(rank, dev)
     biggest = max(int(t) for t in args.tokens.split(",") if t)
     tm = args.tm or max(1024, -(-biggest // 256) * 256)
@@ -215,7 +220,7 @@ def main():
         for r in routes:
             us = [x[0] for x in samples[r]]
             rows_max = graphs[r][2]
-            record = {"tokens": label, "counts": counts, "route": r, "impl": f"stock_cap{cap}_{args.stock_p2p}" if args.stock else f"fused_tm{tm}", "tile": args.tile, "nd": args.nd,
+            record = {"tokens": label, "counts": counts, "route": r, "impl": f"stock_cap{cap}_{args.stock_p2p}" if args.stock else f"fused_tm{tm}", "tile": args.tile, "nd": args.nd, "lag": args.lag,
                       "us_max": us, "us_mean": [x[1] for x in samples[r]], "rows_max": rows_max,
                       "ms_per_layer": [round(u / 1000, 3) for u in us],
                       "ns_per_row": [round(u * 1000 / max(rows_max, 1), 1) for u in us]}
