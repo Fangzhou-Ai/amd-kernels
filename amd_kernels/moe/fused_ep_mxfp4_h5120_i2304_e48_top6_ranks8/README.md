@@ -46,8 +46,9 @@ No loss at any T and routing (uniform T 1 / 64 / 128 tie, 1.01-1.02x). Unequal r
 Limit (uniform, phases from `AKR_EP_TRACE=1`): to T 192 the HBM weight stream binds, 87-94 % of the measured
 7.15 TB/s inside the GEMM loops but 71-77 % for the whole call (arrival, tail and the first tile leave HBM idle); from
 T 384 the return stores bind (T 768: 47 MB in 122 us = the 360 GB/s xGMI ceiling; whole call 44-62 % of HBM).
-Overlapping dispatch / return with the weight stream (expert-group dispatch, weight prefetch, GEMM2 mixed into GEMM1)
-did not pay off. Above 1280 tokens the dispatch takes 256 workgroups, above 2560 each loops over 8-token chunks.
+Overlapping dispatch / return with the weight stream did not pay off to T 768. Above `tm` 1024 (dispatch: 256 workgroups,
+8-token chunks above 2560 tokens) GEMM2 trails GEMM1 by 32 blocks and the combine takes 3 items per pass; `tm` 16384,
+epr 49, eager, T 2048 / 8192 / 16384, ms: uniform 0.79 / 2.48 / 4.83 (49 ns per received row), zipf 1.52 / 5.17 / 10.2.
 
 ## Tests
 
