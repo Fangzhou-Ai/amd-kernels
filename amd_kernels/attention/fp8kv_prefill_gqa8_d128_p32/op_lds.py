@@ -60,10 +60,10 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
 
     def _page_rsrc(self, page, tok0):
         traits = self.traits
+        # offsets stay inside the page, so only the low bound needs the clamp (scalar s_max)
         rows = self.seqlen_kv_i32 - fx.Int32(tok0)
         rows = (rows < fx.Int32(0)).select(fx.Int32(0), rows)
-        rows = (rows > fx.Int32(traits.PAGE_SIZE)).select(fx.Int32(traits.PAGE_SIZE), rows)
-        nrec = fx.Int64(_uniform(rows * fx.Int32(traits.ROW_BYTES)))
+        nrec = fx.Int64(rows * fx.Int32(traits.ROW_BYTES))
         base = self.page_base(_uniform(page))
         lo = _uniform(fx.Int32(base))
         hi = _uniform(fx.Int32(base >> fx.Int64(32)))
