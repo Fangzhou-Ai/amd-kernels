@@ -1,38 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Causal prefill attention over a paged e4m3 KV cache: routes a call by (head_dim, query heads per KV head, page
-size), read from q [T, H, d] and the layer's cache [pages, KV heads, page, 2 * d], to the shape package (``_ROUTES``,
-imported on the first call of its key)."""
+"""Causal prefill attention over a paged e4m3 KV cache: routes a call by (query dtype, head_dim, query heads per KV
+head, page size), read from q [T, H, d] and the layer's cache [pages, KV heads, page, 2 * d], to the shape package
+(``_ROUTES``, imported on the first call of its key).
+
+bf16 queries (the served precision) go to the BF16-MFMA kernel; e4m3 queries (the caller quantized them, a precision
+change the model's tolerance must allow) to the FP8-MFMA kernel."""
 
 import torch
 
 from amd_kernels import routes
 from amd_kernels.routes import Routes, first
 
-_NAMES = ("head_dim", "heads_per_kv", "page_size")
+_NAMES = ("q_dtype", "head_dim", "heads_per_kv", "page_size")
 _ROUTES = Routes(
-    "fp8kv_prefill", {(128, 8, 32): "amd_kernels.attention.fp8kv_prefill_gqa8_d128_p32"}, _NAMES
+    "fp8kv_prefill",
+    {
+        ("bf16", 128, 8, 32): "amd_kernels.attention.fp8kv_prefill_bf16mfma_gqa8_d128_p32",
+        ("e4m3", 128, 8, 32): "amd_kernels.attention.fp8kv_prefill_gqa8_d128_p32",
+    },
+    _NAMES,
 )
 _OP = _ROUTES.op
 _FP8 = (torch.uint8, torch.float8_e4m3fn)
 _I32 = torch.int32
+_QDTYPES = {torch.bfloat16: "bf16", torch.float8_e4m3fn: "e4m3"}
 
 
 def _key(q, kv_cache):
     if kv_cache.dim() != 4 or q.dim() != 3 or kv_cache.shape[1] == 0:
         return None
-    return (kv_cache.shape[3] // 2, q.shape[1] // kv_cache.shape[1], kv_cache.shape[2])
+    return (_QDTYPES.get(q.dtype, str(q.dtype)), kv_cache.shape[3] // 2, q.shape[1] // kv_cache.shape[1],
+            kv_cache.shape[2])
 
 
-def fp8kv_prefill_shapes() -> frozenset[tuple[int, int, int]]:
-    """The (head_dim, query heads per KV head, page size) with a kernel."""
+def fp8kv_prefill_shapes() -> frozenset[tuple[str, int, int, int]]:
+    """The (query dtype, head_dim, query heads per KV head, page size) with a kernel."""
     return _ROUTES.shapes()
 
 
 def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q, max_seqlen_kv, out, q_descale,
                   k_descale, v_descale, softmax_scale):
-    """Causal attention of the packed new tokens ``q`` (e4m3 [T, H, d]) over their sequences' paged caches (prefix
-    and themselves, already inserted) into ``out`` (bf16 [T, H, d])."""
+    """Causal attention of the packed new tokens ``q`` (bf16, or e4m3 with ``q_descale``; [T, H, d]) over their
+    sequences' paged caches (prefix and themselves, already inserted) into ``out`` (bf16 [T, H, d])."""
     return _ROUTES.package(_key(q, kv_cache)).fp8kv_prefill(
         q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q, max_seqlen_kv, out, q_descale, k_descale,
         v_descale, softmax_scale)
@@ -47,9 +57,11 @@ def fp8kv_prefill_blocker(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_
     if key is None:
         return f"{_OP}: q {tuple(q.shape)} ([T, H, d]), KV cache {tuple(kv_cache.shape)} ([pages, Hkv, page, 2d])"
     c = kv_cache
+    bf16 = q.dtype == torch.bfloat16
     return first(
         _ROUTES.blocker(key),
-        None if q.dtype == torch.float8_e4m3fn and q.is_contiguous() else f"{_OP}: q {q.dtype} (contiguous e4m3)",
+        None if q.is_contiguous() else f"{_OP}: q not contiguous",
+        None if (q_descale is None) == bf16 else f"{_OP}: q_descale goes with e4m3 queries only",
         None if c.shape[1] == 1 else f"{_OP}: {c.shape[1]} KV heads per rank (1)",
         None if c.dtype in _FP8 and c.stride(3) == 1 and c.stride(2) == c.shape[3] and c.stride(1) == c.shape[2]
         * c.shape[3] else f"{_OP}: KV cache {c.dtype} stride {c.stride()} (e4m3, dense pages)",
@@ -62,6 +74,6 @@ def fp8kv_prefill_blocker(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_
     )
 
 
-def fp8kv_prefill_warm_up(device, head_dim=128, heads_per_kv=8, page_size=32) -> None:
+def fp8kv_prefill_warm_up(device, q_dtype="bf16", head_dim=128, heads_per_kv=8, page_size=32) -> None:
     """Compile every variant of the shape package (call once at load)."""
-    _ROUTES.package((head_dim, heads_per_kv, page_size)).warm_up(device)
+    _ROUTES.package((q_dtype, head_dim, heads_per_kv, page_size)).warm_up(device)

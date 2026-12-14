@@ -18,7 +18,7 @@ SPLITS = (1, 2, 4, 8)
 RESCALE_LOG2 = 8.0
 _FIXED_TILES = 6.0  # per-workgroup fixed cost in KV-tile units
 _SPLIT_MARGIN = 0.9
-_MIN_TILES_PER_SPLIT = 16
+_MIN_TILES_PER_SPLIT = 8
 
 
 @functools.cache

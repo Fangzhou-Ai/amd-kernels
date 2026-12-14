@@ -826,9 +826,15 @@ class DualwaveFp8KernelContext:
         self.bt_row_i32 = fx.Int32(self.batch_idx) * fx.Int32(self.bt_stride)
 
     def load_pages4(self, first_page):
-        """Four page ids ``first_page .. first_page + 3`` of this sequence: a constant-space
-        s_load (an s_buffer_load would make LLVM wait for the in-flight DMAs)."""
-        byte_off = (self.bt_row_i32 + fx.Int32(first_page)) * 4
+        """Page ids ``first_page .. first_page + 3`` (a multiple of 4) of this sequence: one constant-space s_load (an
+        s_buffer_load would make LLVM wait for the in-flight DMAs). A quad past the sequence's last page reads the
+        last page's quad instead (the rows past the end read zeros anyway), so the look-ahead stays within the
+        sequence's pages rounded up to 4 and never runs off the block table."""
+        last = (self.seqlen_kv_i32 - 1) // self.traits.PAGE_SIZE
+        last = (last > fx.Int32(0)).select(last, fx.Int32(0)) & fx.Int32(-4)
+        idx = fx.Int32(first_page)
+        idx = (idx < last).select(idx, last)
+        byte_off = (self.bt_row_i32 + idx) * 4
         addr = self.bt_base_i64 + fx.Int64(byte_off)
         p = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<4>"), as_mlir_value(addr)).result
         v = llvm.LoadOp(T.vec(4, T.i32), p, alignment=16, invariant=True).result
