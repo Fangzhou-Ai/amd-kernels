@@ -327,3 +327,192 @@ def compile_markov_step(mf: int):
             grid=(NWG, 1, 1), block=(NT, 1, 1), stream=stream)
 
     return launch
+
+
+RES_OFF = WORKSPACE_BYTES  # [NMAX, 4] int32 published step results (token, tag)
+CHAIN_WORKSPACE_BYTES = WORKSPACE_BYTES + NMAX * 16
+
+
+@launcher
+def compile_markov_chain(mf: int, k: int):
+    """All k draft steps in one persistent launch (the 256 workgroups resident): the ``w2`` fragments stay in
+    registers across the steps; workgroup 0 publishes each step's tokens (agent-scope (token, tag) words) and every
+    workgroup polls them before the next step."""
+    NR = 16 * mf
+
+    @fx.struct
+    class Shared:
+        red: fx.Array[fx.Int32, NW * NR * 2 + 8]
+
+    @flyc.kernel(name=f"markov_gumbel_sharded_chain_v262144_r256_ranks8_n{NR}_k{k}", known_block_size=[NT, 1, 1])
+    def kernel(arg_base: fx.Int64, arg_w1: fx.Int64, arg_w2: fx.Int64, arg_anchor: fx.Int64, arg_idx: fx.Int64,
+               arg_pos: fx.Int64, arg_temp: fx.Int64, arg_seed: fx.Int64, arg_cache: fx.Int64, arg_out: fx.Int64,
+               arg_ws: fx.Int64, arg_ctr: fx.Int64, i32_n: fx.Int32, i32_rank: fx.Int32, p0: fx.Int64, p1: fx.Int64,
+               p2: fx.Int64, p3: fx.Int64, p4: fx.Int64, p5: fx.Int64, p6: fx.Int64, p7: fx.Int64):
+        tx = fx.thread_idx.x
+        wg = fx.block_idx.x
+        smem = fx.SharedAllocator().allocate(Shared).peek()
+        lane = tx % 64
+        wave = _uni(tx // 64)
+        l16 = lane % 16
+        g = lane // 16
+        rot = [p0, p1, p2, p3, p4, p5, p6, p7]
+        ctr = _rsrc(arg_ctr, 64)
+        base_tag = _uni(I(buffer_ops.buffer_load(ctr, 0, vec_width=1, dtype=I, cache_modifier=SC1)))
+        anc_r, idx_r, pos_r = _rsrc(arg_anchor), _rsrc(arg_idx), _rsrc(arg_pos)
+        temp_r, seed_r = _rsrc(arg_temp), _rsrc(arg_seed)
+        w1_r = _rsrc(arg_w1, V * RANK * 2)
+        w2_r = _rsrc(arg_w2, VS * RANK * 2)
+        base_r, cache_r = _rsrc(arg_base), _rsrc(arg_cache)
+        ws_r = _rsrc(arg_ws, CHAIN_WORKSPACE_BYTES)
+        outr = _rsrc(arg_out)
+        col0 = wg * COLS + wave * (GPW * 16)
+        gcol0 = i32_rank * VS
+        wf = [[Vec(buffer_ops.buffer_load(w2_r, ((col0 + i * 16 + l16) * RANK + kk * 32 + g * 8) // 2, vec_width=4,
+                                          dtype=I)).bitcast(fx.BFloat16) for kk in range_constexpr(KSTEPS)]
+              for i in range_constexpr(GPW)]
+        rows, oks, rowcs, slots, temps, seeds = [], [], [], [], [], []
+        for f in range_constexpr(mf):
+            row = f * 16 + l16
+            ok = row < i32_n
+            rowc = ok.select(row, I(0))
+            slot = I(buffer_ops.buffer_load(idx_r, rowc, vec_width=1, dtype=I))
+            rows.append(row)
+            oks.append(ok)
+            rowcs.append(rowc)
+            slots.append(slot)
+            temps.append(I(buffer_ops.buffer_load(temp_r, slot, vec_width=1, dtype=I)).bitcast(F))
+            seeds.append(Vec(buffer_ops.buffer_load(seed_r, slot * 2, vec_width=2, dtype=I)))
+        toks = [I(Vec(buffer_ops.buffer_load(anc_r, rowcs[f] * 2, vec_width=2, dtype=I))[0]) for f in range_constexpr(mf)]
+
+        for s in range_constexpr(k):
+            tag = base_tag + (s + 1)
+            bws = [[Vec(buffer_ops.buffer_load(base_r, ((rowcs[f] * k + s) * VS + col0 + i * 16 + g * 4) // 2,
+                                               vec_width=2, dtype=I)) for i in range_constexpr(GPW)]
+                   for f in range_constexpr(mf)]
+            pvs = [Vec(buffer_ops.buffer_load(pos_r, (rowcs[f] * k + s) * 2, vec_width=2, dtype=I))
+                   for f in range_constexpr(mf)]
+            if s > 0:
+                for f in range_constexpr(mf):
+                    rw = Vec(buffer_ops.buffer_load(ws_r, (RES_OFF // 4) + rowcs[f] * 4, vec_width=2, dtype=I,
+                                                    cache_modifier=SC1))
+                    tk_, tg_ = I(rw[0]), I(rw[1])
+                    while tg_ != base_tag + s:
+                        _llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+                        rw = Vec(buffer_ops.buffer_load(ws_r, (RES_OFF // 4) + rowcs[f] * 4, vec_width=2, dtype=I,
+                                                        cache_modifier=SC1))
+                        tk_, tg_ = I(rw[0]), I(rw[1])
+                    toks[f] = tk_
+            acc = [[Vec.filled(4, 0.0, F) for _ in range_constexpr(mf)] for _ in range_constexpr(GPW)]
+            for f in range_constexpr(mf):
+                ef = [Vec(buffer_ops.buffer_load(w1_r, (toks[f] * RANK + kk * 32 + g * 8) // 2, vec_width=4,
+                                                 dtype=I)).bitcast(fx.BFloat16) for kk in range_constexpr(KSTEPS)]
+                for i in range_constexpr(GPW):
+                    for kk in range_constexpr(KSTEPS):
+                        acc[i][f] = Vec(fx.rocdl.mfma_f32_16x16x32_bf16(
+                            Vec.make_type(4, F), [wf[i][kk], ef[kk], acc[i][f], 0, 0, 0]))
+            for f in range_constexpr(mf):
+                ok, slot, temp, sd = oks[f], slots[f], temps[f], seeds[f]
+                h0 = _mix(_mix(_mix(I(0), I(sd[0])), I(sd[1]) ^ s), I(pvs[f][0]) - 1 + (1 << 30))
+                noised = temp != F(0.0)
+                tdiv = noised.select(temp, F(1.0))
+                bv, bi = F(float("-inf")), I(BIG)
+                for i in range_constexpr(GPW):
+                    c = col0 + i * 16 + g * 4
+                    bw = bws[f][i]
+                    ys = []
+                    for j in range_constexpr(4):
+                        bias = _bf16_round(F(acc[i][f][j]))
+                        ys.append(_bf16_round(_unpack(I(bw[j // 2]), j % 2) + bias))
+                    packed = [((ys[0].bitcast(I) >> 16) & 0xFFFF) | (ys[1].bitcast(I) & -65536),
+                              ((ys[2].bitcast(I) >> 16) & 0xFFFF) | (ys[3].bitcast(I) & -65536)]
+                    buffer_ops.buffer_store(Vec.from_elements(packed, I), cache_r, ((slot * k + s) * VS + c) // 2,
+                                            mask=ok & (slot >= 0))
+                    for j in range_constexpr(4):
+                        gc = gcol0 + c + j
+                        val = noised.select(ys[j] / tdiv + _noise(h0, gc), ys[j])
+                        better = val > bv
+                        bv = better.select(val, bv)
+                        bi = better.select(gc, bi)
+                for m in (16, 32):
+                    bv, bi = _comb(bv, bi, _xor_lane_any(bv, m, lane), _xor_lane(bi, m, lane))
+                if lane < 16:
+                    smem.red.ptr[(wave * NR + f * 16 + lane) * 2] = bv.bitcast(I)
+                    smem.red.ptr[(wave * NR + f * 16 + lane) * 2 + 1] = bi
+            fx.gpu.barrier()
+            if tx < NR:
+                v, ix = I(smem.red.ptr[tx * 2]).bitcast(F), I(smem.red.ptr[tx * 2 + 1])
+                for w_ in range_constexpr(1, NW):
+                    v, ix = _comb(v, ix, I(smem.red.ptr[(w_ * NR + tx) * 2]).bitcast(F),
+                                  I(smem.red.ptr[(w_ * NR + tx) * 2 + 1]))
+                buffer_ops.buffer_store(Vec.from_elements([v.bitcast(I), ix, tag, I(0)], I), ws_r,
+                                        (REC_OFF // 4) + (wg * NMAX + tx) * 4, mask=tx < i32_n, cache_modifier=SC1)
+            fx.gpu.barrier()
+            if wg == 0:
+                els = []
+                for r_ in range_constexpr(NR):
+                    rv = Vec(buffer_ops.buffer_load(ws_r, (REC_OFF // 4) + (tx * NMAX + r_) * 4, vec_width=4,
+                                                    dtype=I, cache_modifier=SC1))
+                    els += [I(rv[0]), I(rv[1]), I(rv[2])]
+                rvv = Vec.from_elements(els, I)
+                mm = I(0)
+                for r_ in range_constexpr(NR):
+                    mm = mm | ((r_ < i32_n) & (I(rvv[3 * r_ + 2]) != tag)).select(I(1), I(0))
+                while mm != 0:
+                    _llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+                    els = []
+                    for r_ in range_constexpr(NR):
+                        rv = Vec(buffer_ops.buffer_load(ws_r, (REC_OFF // 4) + (tx * NMAX + r_) * 4, vec_width=4,
+                                                        dtype=I, cache_modifier=SC1))
+                        els += [I(rv[0]), I(rv[1]), I(rv[2])]
+                    rvv = Vec.from_elements(els, I)
+                    mm = I(0)
+                    for r_ in range_constexpr(NR):
+                        mm = mm | ((r_ < i32_n) & (I(rvv[3 * r_ + 2]) != tag)).select(I(1), I(0))
+                for r_ in range_constexpr(NR):
+                    v, ix = I(rvv[3 * r_]).bitcast(F), I(rvv[3 * r_ + 1])
+                    for m in (1, 2, 4, 8, 16, 32):
+                        v, ix = _comb(v, ix, _xor_lane_any(v, m, lane), _xor_lane(ix, m, lane))
+                    if lane == 0:
+                        smem.red.ptr[(wave * NR + r_) * 2] = v.bitcast(I)
+                        smem.red.ptr[(wave * NR + r_) * 2 + 1] = ix
+                fx.gpu.barrier()
+                if tx < 64:
+                    rr = (lane < i32_n).select(lane, I(0))
+                    v, ix = I(smem.red.ptr[(lane % NR) * 2]).bitcast(F), I(smem.red.ptr[(lane % NR) * 2 + 1])
+                    for w_ in range_constexpr(1, NW):
+                        v, ix = _comb(v, ix, I(smem.red.ptr[(w_ * NR + lane % NR) * 2]).bitcast(F),
+                                      I(smem.red.ptr[(w_ * NR + lane % NR) * 2 + 1]))
+                    par = tag & 1
+                    send_off = I64(((par * WORLD + i32_rank) * NMAX) * EX_ROW)
+                    for d in range_constexpr(1, WORLD):
+                        dr = _rsrc(rot[d] + send_off, NMAX * EX_ROW)
+                        buffer_ops.buffer_store(Vec.from_elements([v.bitcast(I), tag, ix, tag], I), dr, lane * 4,
+                                                mask=lane < i32_n, cache_modifier=SYS)
+                    for d in range_constexpr(1, WORLD):
+                        src = (i32_rank + d) & 7
+                        word = rot[0] + I64(((par * WORLD + src) * NMAX + rr) * EX_ROW)
+                        spin_until(word + I64(4), tag)
+                        spin_until(word + I64(12), tag)
+                        pv_ = flag_load(word).bitcast(F)
+                        pi_ = flag_load(word + I64(8))
+                        v, ix = _comb(v, ix, pv_, pi_)
+                    buffer_ops.buffer_store(Vec.from_elements([ix, tag], I), ws_r, (RES_OFF // 4) + rr * 4,
+                                            mask=lane < i32_n, cache_modifier=SC1)
+                    buffer_ops.buffer_store(Vec.from_elements([ix, I(0)], I), outr, (rr * k + s) * 2,
+                                            mask=lane < i32_n)
+                fx.gpu.barrier()
+        if wg == 0:
+            buffer_ops.buffer_store(base_tag + k, ctr, 0, mask=tx == 0, cache_modifier=SC1)
+
+    @flyc.jit
+    def launch(arg_base: fx.Int64, arg_w1: fx.Int64, arg_w2: fx.Int64, arg_anchor: fx.Int64, arg_idx: fx.Int64,
+               arg_pos: fx.Int64, arg_temp: fx.Int64, arg_seed: fx.Int64, arg_cache: fx.Int64, arg_out: fx.Int64,
+               arg_ws: fx.Int64, arg_ctr: fx.Int64, i32_n: fx.Int32, i32_rank: fx.Int32, p0: fx.Int64, p1: fx.Int64,
+               p2: fx.Int64, p3: fx.Int64, p4: fx.Int64, p5: fx.Int64, p6: fx.Int64, p7: fx.Int64,
+               stream: fx.Stream):
+        kernel(arg_base, arg_w1, arg_w2, arg_anchor, arg_idx, arg_pos, arg_temp, arg_seed, arg_cache, arg_out, arg_ws,
+               arg_ctr, i32_n, i32_rank, p0, p1, p2, p3, p4, p5, p6, p7).launch(grid=(NWG, 1, 1), block=(NT, 1, 1),
+                                                                                stream=stream)
+
+    return launch

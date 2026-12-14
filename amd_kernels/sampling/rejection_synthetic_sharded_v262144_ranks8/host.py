@@ -25,7 +25,7 @@ class ShardedSamplerComm:
         self.rank = rank
         self.comm = Rank8Comm(rank, group, device, _kernel.BLOCK_BYTES, counters=2 * MAX_REQS)
         self.device = self.comm.device
-        self.ws = torch.zeros(_kernel.WORKSPACE_BYTES, dtype=torch.uint8, device=self.device)
+        self.ws = torch.zeros(_kernel.FUSED_WORKSPACE_BYTES, dtype=torch.uint8, device=self.device)
 
 
 def make_comm(rank: int, group, device) -> ShardedSamplerComm:
@@ -42,9 +42,14 @@ def _gumbel_exe(draft_full: bool):
     return _kernel.compile_gumbel(draft_full)
 
 
+@functools.cache
+def _fused_exe(draft_full: bool):
+    return _kernel.compile_fused(draft_full)
+
+
 def _rejection_sample_sharded(comm: ShardedSamplerComm, logits, draft_logits, draft_sampled, pos, cu_num_logits,
                               idx_mapping, temperature, draft_temperature, seed, rates, sampled=None,
-                              num_sampled=None):
+                              num_sampled=None, fused: bool = True):
     b = idx_mapping.shape[0]
     dev = logits.device
     s = draft_logits.shape[1]
@@ -66,14 +71,18 @@ def _rejection_sample_sharded(comm: ShardedSamplerComm, logits, draft_logits, dr
     common = (logits.data_ptr(), draft_logits.data_ptr(), draft_sampled.data_ptr(), pos.data_ptr(),
               cu_num_logits.data_ptr(), idx_mapping.data_ptr(), temperature.data_ptr(), draft_temperature.data_ptr(),
               seed.data_ptr(), rates.data_ptr(), comm.ws.data_ptr(), c.ctr.data_ptr())
+    if fused:
+        _run_compiled(_fused_exe(draft_full), *common, sampled.data_ptr(), num_sampled.data_ptr(), b, s, comm.rank,
+                      *c.rot, grid, stream)
+        return sampled, num_sampled
     _run_compiled(_stats_exe(draft_full), *common, b, s, comm.rank, *c.rot, grid, stream)
     _run_compiled(_gumbel_exe(draft_full), *common, sampled.data_ptr(), num_sampled.data_ptr(), b, s, comm.rank,
                   *c.rot, grid, stream)
     return sampled, num_sampled
 
 
-def _mode(comm, logits, draft_logits, *args, **kwargs):
-    return draft_logits.shape[2] == V
+def _mode(comm, logits, draft_logits, *args, fused=True, **kwargs):
+    return draft_logits.shape[2] == V, fused
 
 
 def _sizes(mode):
@@ -92,7 +101,7 @@ def _zeros_args(dev, draft_full):
 
 def _inputs(mode, n, comm, logits, draft_logits, *args, **kwargs):
     """One request of zeros; the warm-up only compiles (nothing launches, so no peer is involved)."""
-    return (comm, *_zeros_args(logits.device, mode)), {}
+    return (comm, *_zeros_args(logits.device, mode[0])), {"fused": mode[1]}
 
 
 rejection_sample_sharded = entry("sampling/rejection_synthetic_sharded_v262144_ranks8", mode=_mode, sizes=_sizes,

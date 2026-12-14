@@ -59,8 +59,8 @@ def check(rank, errors, tag, inp, w1, w2, out, cache):
         ys = y[:, rank * VS:(rank + 1) * VS].float()
         bs = base[:, s, rank * VS:(rank + 1) * VS].float()
         c = cache[idx.long(), s].float()
-        # one bf16 ulp of the bias (|bias| <= |base| + |y|) may survive the sum's rounding
-        tol = (bs.abs() + ys.abs()) * 2.0**-7
+        # one bf16 ulp of the bias (|bias| <= |base| + |y|) plus one rounding of the sum
+        tol = (bs.abs() + ys.abs()) * 2.0**-6
         if bool(((c - ys).abs() > tol).any()):
             errors.append(f"rank {rank} {tag} s={s}: cache differs beyond one bias ulp")
 
