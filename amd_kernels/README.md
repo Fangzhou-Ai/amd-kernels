@@ -374,6 +374,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   vocabulary (163840, 200064) -> package and the reason a call has no kernel.
 - [`sampling/top_p_mask_f32_v200064`](sampling/top_p_mask_f32_v200064/README.md): vLLM's top-p without top-k on fp32
   logits rows, bit for bit: the split chain (<= 64 rows) in one launch, the one-program-per-row kernel above.
+- [`sampling/markov_chain_gumbel_bf16_v262144_r256`](sampling/markov_chain_gumbel_bf16_v262144_r256/README.md): the
+  Ergo DSpark drafter's 6- or 8-step Markov chain over the 262144 vocabulary in one launch.
 - [`sampling/markov_chain_gumbel_bf16_v129280_r256_s5`](sampling/markov_chain_gumbel_bf16_v129280_r256_s5/README.md):
   5-step Markov draft chain for every request of the batch in one launch.
 - [`sampling/rejection_standard_v129280_s5`](sampling/rejection_standard_v129280_s5/README.md): standard rejection
