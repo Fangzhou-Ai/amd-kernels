@@ -31,8 +31,17 @@ def _get_kernel(ql, block_size, stages, stale):
 
 
 @functools.cache
-def _get_combine(ql):
-    return _combine.compile_combine(ql)
+def _get_combine(ql, dg):
+    return _combine.compile_combine(ql, dg)
+
+
+COMBINE_DG = 0
+
+
+def combine_dg(num_reqs):
+    if COMBINE_DG:
+        return COMBINE_DG
+    return 1 if num_reqs <= 4 else (2 if num_reqs <= 16 else 8)
 
 
 @functools.cache
@@ -71,7 +80,7 @@ def verify_fp8kv(q, kv_cache, block_table, seq_lens, ql, sm_scale, k_scale, v_sc
         kv_cache.stride(0), kv_cache.stride(1), c, stream,
     )
     _run_compiled(
-        _get_combine(ql),
+        _get_combine(ql, combine_dg(num_reqs)),
         seq_lens.data_ptr(), v_scale.data_ptr(), part.data_ptr(), part.numel() * 4, output.data_ptr(), num_reqs, G,
         num_heads, num_kv_heads, stream,
     )

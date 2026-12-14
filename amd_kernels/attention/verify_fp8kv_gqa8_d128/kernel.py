@@ -543,6 +543,12 @@ def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True
                         buffer_ops.buffer_store(acc.bitcast(fx.Int32), pr, pbase + ((j * NDT + dt) * 64 + lane) * 4)
                     lse = (l_tot > fx.Float32(0.0)).select(big_raw + fx.math.log2(l_tot), neg_inf)
                     buffer_ops.buffer_store(_bits(lse), pr, pbase + LSE0 + j * NC + n, mask=(w == 0) & (g == 0))
+            else:
+                # an empty range inside a request (fewer chunks than workgroups): an empty partial
+                for j in range_constexpr(NT):
+                    buffer_ops.buffer_store(
+                        _bits(neg_inf), pr, ((wg + req) * i32_hkv + kvh) * PF + LSE0 + j * NC + n, mask=(w == 0) & (g == 0)
+                    )
 
     @flyc.jit
     def launch(
