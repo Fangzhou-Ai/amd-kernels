@@ -28,6 +28,7 @@ LARGE_CONFIG = (64, 1, 3, 4, 3, 256, 4, 3, 3, 8, 256)
 # measured under one TP8 + EP8 rank's uniform routing: benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_dispatch.py
 DISPATCH = (
     (256, (16, 4, 3, 2, 0, 128, 4, 0, 1, 4, 1)),
+    (320, (16, 4, 3, 2, 0, 128, 4, 0, 1, 4, 2)),
     (512, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 2)),
     (768, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 3)),
     (MAX_TOKENS, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 4)),
