@@ -406,6 +406,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   decoder layers around their attention, two ranks (and the TP2 target's dense MLP).
 - [`decoder/bf16_dense_mlp_common`](decoder/bf16_dense_mlp_common/README.md): the dense bf16 MLP shard entry
   (`bf16_dense_mlp`): (hidden, inter) -> package and the reason a call has no kernel.
+- [`decoder/bf16_relu2_mlp_h8192`](decoder/bf16_relu2_mlp_h8192/README.md): Ergo's shared expert (I 1024, bf16 or
+  MXFP8 weights) and layer-0 dense FFN (I 4096) per TP8 rank: up + ReLU², down for 1-288 decode rows.
 - [`decoder/bf16_dense_mlp_h7168_i1792`](decoder/bf16_dense_mlp_h7168_i1792/README.md): the DSpark drafter's dense
   MLP shard (gate_up + SwiGLU, down) on packed bf16 operands.
 - [`decoder/dense_mxfp8_decoder_common`](decoder/dense_mxfp8_decoder_common/README.md): the dense MXFP8 decoder
