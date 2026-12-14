@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Prefill-size launches around the two GEMMs (``kernel``): the routing sort over many workgroups with the MXFP8
-quant of the bf16 rows in its first launch, GEMM2 into sorted rows with per-tile square sums, and the normalizing
-combine that reads each routed row once.
+"""Prefill-size launches: the routing sort over many workgroups with the MXFP8 quant of the bf16 rows in its first
+launch, GEMM1 and GEMM2 (``kernel``'s tiles) in one launch with GEMM2 writing sorted rows and per-tile square sums,
+and the normalizing combine that reads each routed row once.
 
 Sort. ``compile_route_count``: workgroup ``c`` counts the local routes of tokens ``[128 c, 128 c + 128)`` per expert
 into ``CNT[e, c]``; workgroups past the chunks quantize one bf16 row each. ``compile_route_place``: workgroup ``c``
@@ -196,39 +196,6 @@ def compile_route_place(*, block_m, ne=E):
         kernel(TID, TW, CNT, IDS, WT, EIDS, POS, NV, n_tok, e_off, rows).launch(
             grid=((n_tok + (CHUNK - 1)) // CHUNK, 1, 1), block=(THREADS, 1, 1), stream=stream)
     launch.kernel_name = name
-    return launch
-
-
-@functools.cache
-@launcher
-def compile_gemm2_sorted(*, tn=256, bm=64, pf=3, nbuf=3, hot=True, nwv=8, ne=E, wpe=0):
-    """GEMM2 into the sorted rows ``Y`` ``[rows, 8192]`` bf16 and their square sums ``SSQ`` ``[rows, 8192 / tn]``."""
-    tile, lds = _gemm2_tile(tn=tn, bm=bm, pf=pf, nbuf=nbuf, hot=hot, nwv=nwv, ne=ne, sorted_out=True)
-    threads = 64 * nwv
-    name = (f"moe_gemm2_a8w4_sorted_ssq_h8192_i4096_bm{bm}_tn{tn}_pf{pf}" + (f"_ring{nbuf}" if nbuf else "")
-            + ("_hot" if hot else "") + (f"_w{nwv}" if nwv != 4 else "") + (f"_wpe{wpe}" if wpe else ""))
-
-    @fx.struct
-    class Shared:
-        raw: fx.Array[fx.Uint8, lds, 16]
-
-    @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
-    def kernel(A: fx.Tensor, AS: fx.Tensor, W: fx.Tensor, WS: fx.Tensor, OUT: fx.Tensor, SSQ: fx.Tensor,
-               IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor, m: fx.Int32, rows: fx.Int32,
-               nmb: fx.Int32):
-        smem = fx.SharedAllocator().allocate(Shared).peek()
-        tile(fx.Int32(fx.ptrtoint(smem.raw.ptr)), fx.Int32(fx.block_idx.x), A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m,
-             rows, nmb, fx.Int64(0), _tensor_addr(SSQ))
-
-    @flyc.jit
-    def launch(A: fx.Tensor, AS: fx.Tensor, W: fx.Tensor, WS: fx.Tensor, OUT: fx.Tensor, SSQ: fx.Tensor,
-               IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor, NV: fx.Tensor, m: fx.Int32, rows: fx.Int32,
-               nmb: fx.Int32, stream: fx.Stream):
-        kernel(A, AS, W, WS, OUT, SSQ, IDS, WT, EIDS, NV, m, rows, nmb).launch(
-            grid=(nmb * (H // tn), 1, 1), block=(threads, 1, 1), stream=stream)
-    launch.kernel_name = name
-    if wpe:
-        launch.compile_hints = {"waves_per_eu": wpe}
     return launch
 
 

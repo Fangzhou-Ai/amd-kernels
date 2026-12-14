@@ -21,24 +21,30 @@ unnormalized slots.
 
 - `ExpertWeights.from_row_major` / `ExpertWeights.from_shuffled`: the checkpoint tensors in the kernel layouts once,
   or views of tensors already in them.
-- `mxfp4_experts`: the experts of `n <= 32768` tokens (fused launch for `n <= 1024`, separate prefill launches chunked
-  under the 2 GiB slot buffer limit above); a `warm_up` entry per mode (bf16 or MXFP8, slots or combined, local expert
-  count).
+- `mxfp4_experts`: the experts of `n <= 32768` tokens (fused launch up to `host.PREFILL_ABOVE` tokens, prefill
+  launches above); a `warm_up` entry per mode (bf16 or MXFP8, slots or combined, local expert count).
 - `kernel.compile_experts` / `host.DISPATCH`: GEMM1, GEMM2 and the normalizing combine in one launch after the sort
   launch; the token count -> tile table. One call at a time per device (`host.ready_counters`).
+- `prefill` / `host.PREFILL_CONFIG`: routing sort over many workgroups with the bf16 -> MXFP8 quant, GEMM1 + GEMM2
+  into sorted rows with per-tile square sums in one launch, a combine that reads each routed row once.
 
 ## Performance
 
-One MI350X, one TP8 + EP8 rank (256 experts, 32 local, so about one route in eight is local), bf16 tokens, graph
+One MI355X, one TP8 + EP8 rank (256 experts, 32 local, so about one route in eight is local), bf16 tokens, graph
 replay, median us per call; skewed: odds ~ 1 / (rank + 1) over the 256 experts.
 
-| T tokens | 1 | 8 | 16 | 64 | 128 | 256 | 448 | 576 | 1024 |
-|---|---|---|---|---|---|---|---|---|---|
-| uniform | 31.7 | 58.4 | 78.2 | 182.2 | 198.9 | 211.4 | 231.2 | 246.7 | 292.0 |
-| skewed | 14.0 | 44.8 | 50.0 | 133.4 | 172.5 | 245.8 | 224.4 | 248.8 | 288.7 |
+| T tokens | 1 | 8 | 64 | 128 | 256 | 448 |
+|---|---|---|---|---|---|---|
+| uniform | 33.1 | 53.8 | 175.3 | 197.2 | 223.7 | 245.7 |
 
-Limit: the HBM weight stream (35.6 MB per expert); from T 64 most of the 32 local experts are read once per call
-(T 64 uniform: about 28 experts in 182 us, 5.5 TB/s; T 1024: all 32 in 292 us, 3.9 TB/s as the MFMA work grows).
+| T tokens (prefill launches) | 576 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 |
+|---|---|---|---|---|---|---|---|
+| uniform | 229.9 | 233.1 | 284.0 | 377.3 | 635.7 | 1164.2 | 2256.9 |
+| skewed | 238.4 | 228.8 | 273.5 | 373.2 | 654.5 | 755.6 | 1998.1 |
+
+Limits: up to T 448 the HBM weight stream (35.6 MB per expert); at T 2048 the prefill launches stream the 1.14 GB
+of weights at 4.6 TB/s; from T 8192 the GEMMs run at 2.3-2.4 PFLOP/s, MFMA busy 57% at 2.0 GHz, held by the vector
+memory path (weights straight to VGPRs plus the activation DMA, one 8-wave workgroup per CU).
 
 ## Tests
 
@@ -46,4 +52,6 @@ Limit: the HBM weight stream (35.6 MB per expert); from T 64 most of the 32 loca
 python3 -m pytest tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8 -q
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_experts.py
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_dispatch.py
+python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py
+python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_prefill.py
 ```

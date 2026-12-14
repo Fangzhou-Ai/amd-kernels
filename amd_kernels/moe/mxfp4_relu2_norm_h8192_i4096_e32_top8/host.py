@@ -15,7 +15,9 @@ from .kernel import (E, H, I, NE_MAX, READY_STRIDE, TOPK, compile_combine, compi
                      compile_gemm2, compile_sort, max_blocks)
 
 MAX_TOKENS = 1024
-# Prefill-size calls (``MAX_TOKENS`` < n <= ``MAX_CALL_TOKENS``): the launches of ``prefill`` around GEMM1 and GEMM2.
+# Calls above ``PREFILL_ABOVE`` tokens (up to ``MAX_CALL_TOKENS``) take the launches of ``prefill`` (fused launch at 448
+# tokens: 250 us, prefill launches: 232 us; benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py)
+PREFILL_ABOVE = 448
 MAX_CALL_TOKENS = prefill.MAX_TOKENS
 # the prefill path (``_experts_prefill``): (bm, GEMM1 prefetch, GEMM1 16-column tiles per wave, GEMM1 ring stages,
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, waves per workgroup, whole-line activation DMA, K steps per GEMM1
@@ -180,8 +182,8 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     ne = w.n_experts
     assert x.shape[1] == H and topk_ids.shape == (n, TOPK) and 1 <= n <= MAX_CALL_TOKENS
     assert norm_scale.shape == (ne, H) and norm_scale.dtype == torch.float32 and norm_scale.is_contiguous()
-    if n > MAX_TOKENS:
-        assert not return_slots
+    assert n <= MAX_TOKENS or not return_slots
+    if n > PREFILL_ABOVE and not return_slots:
         if out is None:
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
