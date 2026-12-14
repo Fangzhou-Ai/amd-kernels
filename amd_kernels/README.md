@@ -380,6 +380,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   sampling of 5 draft tokens, two launches.
 - [`sampling/rejection_synthetic_sharded_v262144_ranks8`](sampling/rejection_synthetic_sharded_v262144_ranks8/README.md):
   synthetic rejection sampling over 8 vocabulary shards (no logits all-gather), two launches, two scalar hand-offs.
+- [`sampling/markov_gumbel_sharded_v262144_r256_ranks8`](sampling/markov_gumbel_sharded_v262144_r256_ranks8/README.md):
+  the DSpark Markov draft chain over 8 vocabulary shards, one launch and one scalar hand-off per step.
 - [`sampling/top_p_mask_f32_v163840`](sampling/top_p_mask_f32_v163840/README.md): top-p mask of <= 64 fp32 logits rows,
   vocabulary 163840: vLLM's split top-p chain in one launch.
 - [`sampling/markov_chain_common`](sampling/markov_chain_common/README.md): the one-launch Markov draft chain entry.
