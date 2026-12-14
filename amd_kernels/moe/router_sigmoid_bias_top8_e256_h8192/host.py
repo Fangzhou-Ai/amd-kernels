@@ -14,7 +14,7 @@ from .reference import E, H, NE, TOPK, max_blocks, shuffle_weight, unshuffle_wei
 
 DECODE_MAX = decode.MAX_M
 MAX_TOKENS = 32768
-EXPERTS_FUSED_MAX = 1024  # the experts' fused launch (above it: separate prefill launches on 64-row blocks)
+EXPERTS_FUSED_MAX = 448  # the experts' fused launch (``PREFILL_ABOVE``; above it: prefill launches on 64-row blocks)
 
 
 def block_m_for(n: int) -> int:
