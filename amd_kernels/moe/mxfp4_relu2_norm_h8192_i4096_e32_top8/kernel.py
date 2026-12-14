@@ -470,13 +470,15 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
 
 
 @functools.cache
-def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot=False, nwv=4, ne=E):
+def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot=False, nwv=4, ne=E, sorted_out=False):
     """The GEMM2 tile body ``tile(base, rb, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows, nmb, ready, done)`` of
     workgroup ``rb`` and its LDS bytes. ``nbuf`` > 0: the intermediate rows stream through an ``nbuf``-stage LDS ring
     by async DMA. ``signal`` = GEMM1's tiles per block (> 0): the tile waits for them at ``ready`` after its weight
     loads are in flight, stores write-through and, with ``combine``, counts its block at ``done``. ``rows_out``: the
     row's output goes to row ``token`` (its input row) instead of slot ``token * 8 + slot``. ``nwv`` waves per
-    workgroup (8: two waves per SIMD, ``bm`` >= 64, ``tn`` 256)."""
+    workgroup (8: two waves per SIMD, ``bm`` >= 64, ``tn`` 256). ``sorted_out``: the output row is the sorted row
+    (``OUT`` ``[rows, 8192]``, addressed per block from a 64-bit base), and ``done`` is the address of the fp32 square
+    sums ``[rows, 8192 / tn]`` of each row's bf16 values over this tile's columns."""
     assert tn in (128, 256, 512) and bm in (16, 32, 64, 128) and H % tn == 0 and (nbuf == 0 or bm >= 32)
     assert nwv == 4 and tn <= 256 or bm >= 64 and nbuf > 0 and tn >= 256
     ni, mr = tn // (16 * nwv), bm // 16
@@ -508,8 +510,14 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
             wr = buffer_ops.create_buffer_resource(W, max_size=False, num_records_bytes=H * I // 2,
                                                    base_byte_offset=fx.Int64(expert) * (H * I // 2))
             sw = buffer_ops.create_buffer_resource(WS, max_size=False, num_records_bytes=ne * H * (I // 32))
-            out = buffer_ops.create_buffer_resource(OUT, max_size=False,
-                                                    num_records_bytes=m * (1 if rows_out else TOPK) * H * 2)
+            if const_expr(sorted_out):
+                out = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=bm * H * 2,
+                                                        base_byte_offset=fx.Int64(mb * bm) * (H * 2))
+                ssq_r = buffer_ops.create_buffer_resource_from_addr(
+                    _raw(done + fx.Int64(mb * bm) * ((H // tn) * 4)), num_records_bytes=bm * (H // tn) * 4)
+            else:
+                out = buffer_ops.create_buffer_resource(OUT, max_size=False,
+                                                        num_records_bytes=m * (1 if rows_out else TOPK) * H * 2)
             ad = [((mb * mr + mi) * (KT2 * 2048) + lane * 16) // 4 for mi in range_constexpr(mr)]
             sd = [(mb * mr + mi) * (KT2 * 16) + l16 for mi in range_constexpr(mr)]
             wd = [((nb * (tn // 16) + wave * ni + j) * KT2 * 1024 + q16 * 256 + l16 * 16) // 4
@@ -633,10 +641,19 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                 row = rr * rpp + tx // tpr
                 packed = epi_ids[rr]
                 token, slot = packed & 0xFFFFFF, packed.shrui(fx.Int32(24))
-                dst = token if rows_out else token * TOPK + slot
+                dst = row if sorted_out else (token if rows_out else token * TOPK + slot)
                 col = tx % tpr * 8
                 v = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, row * row_b + col * 2), alignment=16))
                 buffer_ops.buffer_store(v, out, (dst * H + nb * tn + col) // 2, mask=token < m, **st_kw)
+                if const_expr(sorted_out):
+                    sq = fx.Float32(0.0)
+                    for j in range_constexpr(4):
+                        dw = fx.Int32(v[j])
+                        lo, hi = (dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)
+                        sq = fx.math.fma(hi, hi, fx.math.fma(lo, lo, sq))
+                    for sh in range_constexpr(tpr.bit_length() - 1):
+                        sq = sq + sq.shuffle_xor(1 << sh, 64)
+                    buffer_ops.buffer_store(sq, ssq_r, row * (H // tn) + nb, mask=(token < m) & (tx % tpr == 0))
             if const_expr(signal):
                 fx.rocdl.s_waitcnt(vmcnt=0)
                 fx.gpu.barrier()

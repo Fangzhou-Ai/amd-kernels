@@ -10,6 +10,7 @@ import torch
 from amd_kernels.common.tensor_shim import _run_compiled
 from amd_kernels.warm_up import entry
 
+from . import prefill
 from .kernel import (E, H, I, NE_MAX, READY_STRIDE, TOPK, compile_combine, compile_experts, compile_gemm1,
                      compile_gemm2, compile_quant, compile_sort, max_blocks)
 
@@ -22,6 +23,8 @@ MAX_CALL_TOKENS = 32768
 # (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs, GEMM1 ring stages, GEMM2 columns, GEMM2 prefetch, GEMM2
 # ring stages, cached weight loads, waves per workgroup, combine threads); bm 64 measured fastest at 2K-16K tokens
 LARGE_CONFIG = (64, 1, 3, 4, 3, 256, 4, 3, 3, 8, 256)
+# the prefill path (``_experts_prefill``): GEMM2 with 512 columns
+PREFILL_CONFIG = (64, 1, 3, 4, 3, 512, 3, 3, 3, 8, 256)
 # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,
 # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, cached weight loads for experts with several blocks (1 GEMM2,
 # 2 GEMM1, 3 both), waves per workgroup, tokens per combine workgroup);
@@ -186,7 +189,7 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
         if out is None:
             out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
         assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
-        return _experts_large(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset)
+        return _experts_prefill(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset)
     cfg = config_for(n)
     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
     xq, xs, quant = _activation(x, x_scales)
@@ -259,6 +262,55 @@ def _experts_large_chunk(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps
     local_ids = topk_ids.contiguous().int() - expert_offset
     _run_compiled(compile_combine(ne=ne, threads=cthreads), local_ids.view(-1), topk_weights.contiguous().float().view(-1),
                   norm_scale.view(-1), slots.view(-1), out.view(-1), n, _eps_bits(eps), torch.cuda.current_stream())
+    return out
+
+
+def route_sort(topk_ids, topk_weights, block_m, ne=E, expert_offset=0, x=None, xq=None, xs=None):
+    """Prefill-size routing sort (``prefill``): (ids, weights, block experts, padded row count, ``POS`` ``[n, 8]``);
+    with bf16 ``x`` the first launch also quantizes its rows into ``xq`` / ``xs``."""
+    n = topk_ids.shape[0]
+    dev = topk_ids.device
+    nb = max_blocks(n, block_m, ne)
+    rows = nb * block_m
+    ids = torch.empty(rows, dtype=torch.int32, device=dev)
+    wts = torch.empty(rows, dtype=torch.float32, device=dev)
+    eids = torch.empty(nb, dtype=torch.int32, device=dev)
+    nv = torch.empty(1, dtype=torch.int32, device=dev)
+    pos = torch.empty((n, TOPK), dtype=torch.int32, device=dev)
+    cnt = torch.empty(ne * prefill.MAX_CHUNKS, dtype=torch.int32, device=dev)
+    tid = topk_ids.contiguous().view(-1)
+    if tid.dtype != torch.int32:
+        tid = tid.int()
+    tw = topk_weights.contiguous().view(-1)
+    if tw.dtype != torch.float32:
+        tw = tw.float()
+    quant = x is not None
+    stream = torch.cuda.current_stream()
+    _run_compiled(prefill.compile_route_count(ne=ne, quant=quant), tid, cnt, x.view(-1) if quant else tid,
+                  xq.view(-1) if quant else tid, xs.view(-1) if quant else tid, n, expert_offset, stream)
+    _run_compiled(prefill.compile_route_place(block_m=block_m, ne=ne), tid, tw, cnt, ids, wts, eids, pos.view(-1), nv,
+                  n, expert_offset, rows, stream)
+    return ids, wts, eids, nv, pos, tid, tw
+
+
+def _experts_prefill(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset):
+    n = x.shape[0]
+    ne = w.n_experts
+    bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, _ = PREFILL_CONFIG
+    xq, xs, quant = _activation(x, x_scales)
+    ids, wts, eids, nv, pos, tid, tw = route_sort(topk_ids, topk_weights, bm, ne, expert_offset,
+                                                  *((x, xq, xs) if quant else ()))
+    rows = ids.numel()
+    q, s = gemm1_relu2_quant(xq, xs, w, ids, eids, nv, bm=bm, kw=kw, pf=pf1, rows=rows, ni=ni, nbuf=nb1,
+                             nwv=nwv, hot=bool(hot & 2))
+    y = torch.empty((rows, H), dtype=torch.bfloat16, device=x.device)
+    ssq = torch.empty((rows, H // tn), dtype=torch.float32, device=x.device)
+    stream = torch.cuda.current_stream()
+    _run_compiled(prefill.compile_gemm2_sorted(tn=tn, bm=bm, pf=pf2, nbuf=nb2, hot=bool(hot & 1), nwv=nwv, ne=ne),
+                  q, s, w.w2.view(-1), w.w2_scale.view(-1), y.view(torch.int32).view(-1), ssq.view(-1), ids, wts, eids, nv, n, rows,
+                  max_blocks(n, bm, ne), stream)
+    _run_compiled(prefill.compile_combine_sorted(parts=H // tn, ne=ne), tid, tw, pos.view(-1), norm_scale.view(-1),
+                  y.view(torch.int32).view(-1), ssq.view(-1), out.view(-1), n, rows, _eps_bits(eps), expert_offset, stream)
     return out
 
 
