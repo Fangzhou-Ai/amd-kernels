@@ -163,6 +163,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 - [`attention/nvfp4_sparse_layer_gqa16_d128_p128_top16`](attention/nvfp4_sparse_layer_gqa16_d128_p128_top16/README.md):
   one NVFP4 sparse attention layer at its served dtypes, TP4 and TP2: the indexer, the warm-up, the decode / prefill
   calls.
+- [`attention/verify_fp8kv_gqa8_d128`](attention/verify_fp8kv_gqa8_d128/README.md): speculative-verify attention
+  of full-attention layers over an fp8 KV cache, 8 query heads per KV head (Ergo global layers, TP8).
 - [`attention/swa_decode_fp8kv_gqa16_d128`](attention/swa_decode_fp8kv_gqa16_d128/README.md): the draft's
   sliding-window decode attention over an fp8 KV cache, 1 or 2 KV heads per GPU (TP4 / TP2).
 - [`attention/norm_rope_fp8_insert_d128_rot64`](attention/norm_rope_fp8_insert_d128_rot64/README.md): the draft's
@@ -221,6 +223,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   attention entries (decode, index + decode, prefill) and the layer object (`prepare_nvfp4_sparse_layer`).
 - [`attention/swa_decode_common`](attention/swa_decode_common/README.md): the sliding-window decode entry (o_proj
   input).
+- [`attention/verify_decode_common`](attention/verify_decode_common/README.md): the full-attention speculative-verify
+  entry.
 
 ## Indexer
 

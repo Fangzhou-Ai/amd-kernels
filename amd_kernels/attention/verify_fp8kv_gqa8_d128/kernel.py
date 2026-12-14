@@ -9,8 +9,16 @@ in fp32 (exp2), P rounded to bf16, fp32 accumulation. The K scale folds into the
 the combine.
 
 Query columns: an MFMA tile is 16 columns = 2 positions x 8 heads (column n: position 2 j + n // 8 of tile j,
-head n % 8), ``ceil(ql / 2)`` tiles per request. The MFMA operand layouts, the permuted head dims and the
-byte-transposed V are those of ``swa_decode_fp8kv_gqa16_d128/kernel.py`` with a tile in place of a row.
+head n % 8), ``ceil(ql / 2)`` tiles per request; a wave keeps every tile's O^T (fp32) and Q^T in registers. The S^T
+operand layout and the permuted head dims of QK are those of ``swa_decode_fp8kv_gqa16_d128/kernel.py`` with a tile in
+place of a row, so S^T's lanes are P^T's operand.
+
+Data path: each wave streams its chunks (32 tokens = 8 KB) into its own ``stages`` LDS slots by ``buffer_load ... lds``
+(``stages - 1`` chunks in flight, explicit vmcnt waits, past a sequence end the bytes read as zero); 16-byte columns
+are XOR-swizzled by key so the K row reads (``ds_read_b128``) and the V^T reads are bank-conflict free. V^T comes
+transposed out of LDS by ``ds_read_b64_tr_b8`` (lane l of a 16-lane group supplies an 8-byte row, lane i receives
+byte i % 8 of the rows of lanes 2 j + i // 8). Softmax keeps P against the running max as it is and only takes a
+chunk's max (rescaling O) when some lane's P sum passes 2^8 (or on the first chunk).
 
 Work: the requests' 32-key chunks, concatenated, are cut into ``G`` equal ranges (one per workgroup, computed on
 device from ``seq_lens``), so a workgroup's time tracks the total KV bytes, not the longest request. A range
@@ -38,7 +46,6 @@ NC = 16  # MFMA columns per tile: 2 positions x 8 heads
 TOK_B = 2 * D
 NDT = D // 16
 NKS = D // 32
-RAW = 32
 NW = 4
 LOG2E = 1.4426950409
 PRELOAD_HINTS = {
@@ -109,10 +116,6 @@ def _exp2(x):
     return fx.Float32(fx.rocdl.exp2(fx.Float32.ir_type, fx.Float32(x).ir_value()))
 
 
-def _perm(hi, lo, sel):
-    return fx.Int32(_rocdl.perm_b32(fx.Int32(hi), fx.Int32(lo), fx.Int32(sel)))
-
-
 def _bf16x2_e4m3(word, hi):
     return Vec(
         fx.rocdl.cvt_scalef32_pk_bf16_fp8(
@@ -125,14 +128,6 @@ def _bf16x8_e4m3(lo, hi):
     return Vec.from_elements(
         [_bf16x2_e4m3(lo, False), _bf16x2_e4m3(lo, True), _bf16x2_e4m3(hi, False), _bf16x2_e4m3(hi, True)], fx.Int32
     )
-
-
-def _transpose4(a, b, c, d):
-    x = _perm(b, a, 0x06020400)
-    y = _perm(b, a, 0x07030501)
-    u = _perm(d, c, 0x06020400)
-    v = _perm(d, c, 0x07030501)
-    return [_perm(u, x, 0x05040100), _perm(v, y, 0x05040100), _perm(u, x, 0x07060302), _perm(v, y, 0x07060302)]
 
 
 def _popcount_ballot(pred):
