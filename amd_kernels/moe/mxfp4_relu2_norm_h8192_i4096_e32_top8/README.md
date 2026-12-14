@@ -29,16 +29,19 @@ unnormalized slots.
 
 ## Performance
 
-One MI350X, one TP8 + EP8 rank (256 experts, 32 local, so about one route in eight is local), bf16 tokens, graph
-replay, median us per call; skewed: odds ~ 1 / (rank + 1) over the 256 experts.
+One MI355X, one TP8 + EP8 rank (256 experts, 32 local, so about one route in eight is local), bf16 tokens, graph
+replay over 8 layers of distinct weights (cold: 9 GB rotated), median us per layer; skewed: odds ~ 1 / (rank + 1)
+over the 256 experts; previous: the fused launch with its dead tiles between the GEMM1 and GEMM2 tiles.
 
-| T tokens | 1 | 8 | 16 | 64 | 128 | 256 | 448 | 576 | 1024 |
+| T tokens | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 224 | 288 |
 |---|---|---|---|---|---|---|---|---|---|
-| uniform | 31.7 | 58.4 | 78.2 | 182.2 | 198.9 | 211.4 | 231.2 | 246.7 | 292.0 |
-| skewed | 14.0 | 44.8 | 50.0 | 133.4 | 172.5 | 245.8 | 224.4 | 248.8 | 288.7 |
+| uniform | 57.5 | 76.8 | 118.7 | 167.2 | 176.1 | 186.9 | 193.1 | 201.6 | 230.9 |
+| uniform, previous | 61.2 | 79.8 | 121.6 | 174.3 | 182.8 | 194.0 | 198.9 | 209.0 | 235.1 |
+| skewed | 42.6 | 62.3 | 79.6 | 115.0 | 128.0 | 162.8 | 176.4 | 210.1 | 220.8 |
+| skewed, previous | 46.3 | 64.9 | 84.4 | 121.4 | 133.4 | 167.5 | 180.9 | 212.5 | 217.7 |
 
-Limit: the HBM weight stream (35.6 MB per expert); from T 64 most of the 32 local experts are read once per call
-(T 64 uniform: about 28 experts in 182 us, 5.5 TB/s; T 1024: all 32 in 292 us, 3.9 TB/s as the MFMA work grows).
+Limit: the HBM weight stream (35.6 MB per expert); T 72 uniform reads 29.4 experts (1.05 GB) at 5.95 TB/s, 86% of
+the 6.9 TB/s pure-read ceiling of this GPU; the rest is the GEMM1 -> GEMM2 hand-off and the combine tail.
 
 ## Tests
 
