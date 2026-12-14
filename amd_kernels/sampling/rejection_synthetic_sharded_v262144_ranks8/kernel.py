@@ -14,6 +14,9 @@ the same workgroups scan their chunk of the resample row (residual or target row
 plain argmax at temperature 0), the last of a request folds the chunks to the shard's (value, lowest id), trades it
 with the peers the same way and every rank writes the request's tokens. Requests without a residual draw skip the
 first hand-off (the same on every rank, so the epochs stay aligned).
+``compile_fused`` (the served path) runs both phases in one launch: a request's chunk workgroups (co-resident, one
+XCD) keep their target and draft columns in registers, the last of phase 1 publishes the global lse words with a
+ready word (its epoch, agent scope) and the others poll it before the scan.
 Ticket words are atomics (counting only) and are zero again at the end of every launch; each output has one writer.
 exp and log are v_exp_f32 / v_log_f32 (last bits differ from Triton's).
 """
