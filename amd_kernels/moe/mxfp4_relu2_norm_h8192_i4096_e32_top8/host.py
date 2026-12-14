@@ -120,14 +120,14 @@ def moe_sort(topk_ids, topk_weights, block_m, x=None, xq=None, xs=None, ne=E, ex
     return ids, wts, eids, nv
 
 
-def gemm1_relu2_quant(x_codes, x_scales, w, ids, eids, nv, *, bm, kw, pf, rows, ni=2, nbuf=0, nwv=4, hot=False):
+def gemm1_relu2_quant(x_codes, x_scales, w, ids, eids, nv, *, bm, kw, pf, rows, ni=2, nbuf=0, nwv=4, hot=False, ks=1, wpe=0):
     """Sorted rows' ReLU² MXFP8 intermediate in GEMM2's operand layout (``reference.unpack_rows`` gives
     ``[rows, 4096]`` e4m3 codes and ``[rows, 128]`` e8m0)."""
     n = x_codes.shape[0]
     q = torch.empty(rows * I, dtype=torch.uint8, device=x_codes.device)
     s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=x_codes.device)
     ne = w.n_experts
-    exe = compile_gemm1(kw=kw, pf=pf, bm=bm, ni=ni, nbuf=nbuf, nwv=nwv, ne=ne, hot=hot)
+    exe = compile_gemm1(kw=kw, pf=pf, bm=bm, ni=ni, nbuf=nbuf, nwv=nwv, ne=ne, hot=hot, ks=ks, wpe=wpe)
     _run_compiled(exe, x_codes.view(torch.uint8).view(-1),
                   x_scales.view(torch.uint8).view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s,
                   ids, eids, nv, n, rows, max_blocks(n, bm, ne), torch.cuda.current_stream())

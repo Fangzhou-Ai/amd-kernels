@@ -224,14 +224,16 @@ def _signal(addr):
 
 
 @functools.cache
-def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
+def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, ks=1):
     """The GEMM1 tile body ``tile(base, rb, A, AS, W, WS, Q, S, IDS, EIDS, NV, m, rows, nmb, ready)`` of workgroup
     ``rb`` (``base`` its LDS), and its columns per workgroup and LDS bytes. ``nbuf`` > 0: the activation rows of the
     block stream through an ``nbuf``-stage LDS ring by async DMA (gathered by token, written in MFMA fragment order)
     and every wave reads them from there (``kw`` 1). ``signal``: write-through stores, counted at ``ready``. ``nwv``
     waves per workgroup (8: two waves per SIMD, ``bm`` >= 64). ``hot``: an expert with several blocks loads its weights
-    cached, so that the blocks running at the same time share them in L2."""
-    assert kw in (1, 2, 4) and bm in (16, 32, 64, 128) and ni in (2, 4) and (nbuf == 0 or kw == 1 and bm >= 32)
+    cached, so that the blocks running at the same time share them in L2. ``ks``: 128-K steps per ring stage (one
+    barrier per stage)."""
+    assert ks == 1 or nbuf > 0 and bm >= 32
+    assert kw in (1, 2, 4) and bm in (16, 32, 64, 128) and ni in (2, 4, 8) and (nbuf == 0 or kw == 1 and bm >= 32)
     assert nwv == 4 or bm >= 64 and nbuf > 0 and kw == 1
     nw = nwv // kw
     tn, kt, mr = nw * 16 * ni, KT1 // kw, bm // 16
@@ -239,7 +241,7 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
     sag = 4 if kt % 4 == 0 else 2  # K steps per activation-scale load
     nacc = mr * ni
     apipe = nbuf > 0 and bm >= 32  # the MFMAs of one row tile run under the LDS read of the next
-    pitch = bm * 128  # one ring stage: bm rows x one 128-K step
+    pitch = bm * 128 * ks  # one ring stage: bm rows x ks 128-K steps
     sc_rounds = -(-(-(-(bm * (H // 32)) // 1024)) // nwv)  # DMA rounds of the block's scale tile (bm rows x 256 B)
     lds = max(4 * nacc * 64 * 16 if kw > 1 else 0, nbuf * pitch + (sc_rounds * nwv * 1024 if nbuf else 0), 16)
     st_kw = {"cache_modifier": SC1} if signal else {}
@@ -282,19 +284,23 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
                         t_d = fx.Int32(IDS[mb * bm + (d // 2) * 16 + l16]) & 0xFFFFFF
                         dma_src.append(t_d * H + (d % 2) * 64 + q16 * 16)
 
-                    # scale tile DMA: lane chunk n = (nwv q + wave) * 64 + lane of 16 B, row n // 16 (rows past the tile
-                    # read a valid row and land in the padding)
+                    # scale tile DMA: lane chunk n = (nwv q + wave) * 64 + lane of 16 B is chunk n // bm (4 K steps) of
+                    # row n % bm, so that 16 rows' words of one K step sit in 16 different bank quads (chunks past the
+                    # tile read a valid row and land in the padding)
                     sc_src = []
                     for q in range_constexpr(sc_rounds):
                         n = (wave + nwv * q) * 64 + lane
-                        r = n // (H // 32 // 16)
-                        r = (r < bm).select(r, fx.Int32(bm - 1))
+                        r = n % bm
+                        c = n // bm
+                        c = (c < H // 32 // 16).select(c, fx.Int32(H // 32 // 16 - 1))
                         t_r = fx.Int32(IDS[mb * bm + r]) & 0xFFFFFF
-                        sc_src.append(t_r * (H // 32) + (n % (H // 32 // 16)) * 16)
+                        sc_src.append(t_r * (H // 32) + c * 16)
 
                     def issue(t):
-                        for j in range_constexpr(2 * mr // nwv):
-                            _dma(ar, base + (t % nbuf) * pitch + (wave + nwv * j) * 1024, dma_src[j], t * 128)
+                        for h in range_constexpr(ks):
+                            for j in range_constexpr(2 * mr // nwv):
+                                _dma(ar, base + (t % nbuf) * pitch + h * (bm * 128) + (wave + nwv * j) * 1024,
+                                     dma_src[j], (t * ks + h) * 128)
                         if const_expr(t == 0):
                             for q in range_constexpr(sc_rounds):
                                 _dma(sr, base + nbuf * pitch + (q * nwv + wave) * 1024, sc_src[q], 0)
@@ -323,8 +329,8 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
                     return aa, sa, bb, sbv[0]
 
                 def lds_sa(k):
-                    return [(fx.Int32(llvm.load(T.i32, _lds_ptr(base, nbuf * pitch + (mi * 16 + l16) * (H // 32)
-                                                                + k * 4), alignment=4)) >> (q16 * 8)) & 255
+                    return [(fx.Int32(llvm.load(T.i32, _lds_ptr(base, nbuf * pitch + ((k // 4) * bm + mi * 16 + l16) * 16
+                                                                + (k % 4) * 4), alignment=4)) >> (q16 * 8)) & 255
                             for mi in range_constexpr(mr)]
 
                 def load_pieces(k):
@@ -351,13 +357,14 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
                 if const_expr(apipe):
 
                     def lds_frag(k, mi):
-                        st = base + (k % nbuf) * pitch
+                        st = base + ((k // ks) % nbuf) * pitch + (k % ks) * (bm * 128)
                         return _lds_load8(st, (mi * 2) * 1024 + lane * 16, (mi * 2 + 1) * 1024 + lane * 16)
 
                     for t in range_constexpr(nbuf - 1):
                         issue(t)
                     ring = [load_vec(k) for k in range_constexpr(pf)]
-                    fx.rocdl.wait_asyncmark(min(nbuf - 2, kt - 1))
+                    nst = kt // ks
+                    fx.rocdl.wait_asyncmark(min(nbuf - 2, nst - 1))
                     fx.gpu.barrier()
                     nxt = lds_frag(0, 0)
                     issue(nbuf - 1)
@@ -373,13 +380,16 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
                             # k + 1's first, once its stage is in LDS (every wave is done reading step k - 1's)
                             if const_expr(mi + 1 < mr):
                                 nxt = lds_frag(k, mi + 1)
+                            elif const_expr(k + 1 < kt and (k + 1) % ks != 0):
+                                nxt = lds_frag(k + 1, 0)
                             elif const_expr(k + 1 < kt):
-                                fx.rocdl.wait_asyncmark(min(nbuf - 2, kt - 2 - k))
+                                u = k // ks
+                                fx.rocdl.wait_asyncmark(min(nbuf - 2, nst - 2 - u))
                                 fx.rocdl.s_waitcnt(lgkmcnt=0)
                                 fx.gpu.barrier()
                                 nxt = lds_frag(k + 1, 0)
-                                if const_expr(k + nbuf < kt):
-                                    issue(k + nbuf)
+                                if const_expr(u + nbuf < nst):
+                                    issue(u + nbuf)
                             for j in range_constexpr(ni):
                                 if len(pcs) > 0 and n_mfma % gap == 0:  # the next step's loads, spread over the MFMAs
                                     pcs.pop(0)()
@@ -781,11 +791,12 @@ def _combine_tile(*, signal=False, threads=THREADS, step=1, per_wg=1, ne=E):
 
 @functools.cache
 @launcher
-def compile_gemm1(*, kw=4, pf=3, bm=16, ni=2, nbuf=0, nwv=4, ne=E, hot=False):
-    tile, tn, lds = _gemm1_tile(kw=kw, pf=pf, bm=bm, ni=ni, nbuf=nbuf, nwv=nwv, ne=ne, hot=hot)
+def compile_gemm1(*, kw=4, pf=3, bm=16, ni=2, nbuf=0, nwv=4, ne=E, hot=False, ks=1, wpe=0):
+    tile, tn, lds = _gemm1_tile(kw=kw, pf=pf, bm=bm, ni=ni, nbuf=nbuf, nwv=nwv, ne=ne, hot=hot, ks=ks)
     threads = 64 * nwv
     name = (f"moe_gemm1_a8w4_relu2_mxfp8_h8192_i4096_bm{bm}_tn{tn}_kw{kw}_pf{pf}"
-            + (f"_ring{nbuf}" if nbuf else "") + (f"_w{nwv}" if nwv != 4 else "") + ("_hot" if hot else ""))
+            + (f"_ring{nbuf}" if nbuf else "") + (f"_ks{ks}" if ks != 1 else "") + (f"_w{nwv}" if nwv != 4 else "")
+            + ("_hot" if hot else "") + (f"_wpe{wpe}" if wpe else ""))
 
     @fx.struct
     class Shared:
@@ -805,6 +816,8 @@ def compile_gemm1(*, kw=4, pf=3, bm=16, ni=2, nbuf=0, nwv=4, ne=E, hot=False):
         kernel(A, AS, W, WS, Q, S, IDS, EIDS, NV, m, rows, nmb).launch(
             grid=(nmb * (I // tn), 1, 1), block=(threads, 1, 1), stream=stream)
     launch_gemm1.kernel_name = name
+    if wpe:
+        launch_gemm1.compile_hints = {"waves_per_eu": wpe}
     return launch_gemm1
 
 

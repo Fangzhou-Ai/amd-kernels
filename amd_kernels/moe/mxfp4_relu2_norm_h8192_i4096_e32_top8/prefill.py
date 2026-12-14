@@ -201,12 +201,12 @@ def compile_route_place(*, block_m, ne=E):
 
 @functools.cache
 @launcher
-def compile_gemm2_sorted(*, tn=256, bm=64, pf=3, nbuf=3, hot=True, nwv=8, ne=E):
+def compile_gemm2_sorted(*, tn=256, bm=64, pf=3, nbuf=3, hot=True, nwv=8, ne=E, wpe=0):
     """GEMM2 into the sorted rows ``Y`` ``[rows, 8192]`` bf16 and their square sums ``SSQ`` ``[rows, 8192 / tn]``."""
     tile, lds = _gemm2_tile(tn=tn, bm=bm, pf=pf, nbuf=nbuf, hot=hot, nwv=nwv, ne=ne, sorted_out=True)
     threads = 64 * nwv
     name = (f"moe_gemm2_a8w4_sorted_ssq_h8192_i4096_bm{bm}_tn{tn}_pf{pf}" + (f"_ring{nbuf}" if nbuf else "")
-            + ("_hot" if hot else "") + (f"_w{nwv}" if nwv != 4 else ""))
+            + ("_hot" if hot else "") + (f"_w{nwv}" if nwv != 4 else "") + (f"_wpe{wpe}" if wpe else ""))
 
     @fx.struct
     class Shared:
@@ -227,6 +227,8 @@ def compile_gemm2_sorted(*, tn=256, bm=64, pf=3, nbuf=3, hot=True, nwv=8, ne=E):
         kernel(A, AS, W, WS, OUT, SSQ, IDS, WT, EIDS, NV, m, rows, nmb).launch(
             grid=(nmb * (H // tn), 1, 1), block=(threads, 1, 1), stream=stream)
     launch.kernel_name = name
+    if wpe:
+        launch.compile_hints = {"waves_per_eu": wpe}
     return launch
 
 
