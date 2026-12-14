@@ -150,6 +150,11 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 
 ## Attention
 
+- [`attention/bf16_qkv_norm_rope_insert_common`](attention/bf16_qkv_norm_rope_insert_common/host.py): the bf16 QKV
+  projection with q / k norm, RoPE and the K / V insert in one launch (`bf16_qkv_norm_rope_insert`), routed by (N, K).
+- [`attention/bf16_qkv_norm_rope_insert_n1280_k8192_d128`](attention/bf16_qkv_norm_rope_insert_n1280_k8192_d128/README.md):
+  Ergo TP8 attention prologue: QKV GEMM (N 1280, K 8192) + q / k RMS norm + interleaved RoPE + bf16 / e4m3 K / V
+  insert, 1-512 rows, one launch.
 - [`attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16`](attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16/README.md):
   sparse prefill attention over the NVFP4 KV cache, 1 or 2 KV heads per GPU (TP4 / TP2; bf16, fp16 or fp8 compute).
 - [`attention/nvfp4_sparse_decode_gqa16_d128_p128_top16`](attention/nvfp4_sparse_decode_gqa16_d128_p128_top16/README.md):
