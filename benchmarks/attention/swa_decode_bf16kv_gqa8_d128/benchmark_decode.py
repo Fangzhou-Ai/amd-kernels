@@ -5,8 +5,8 @@
 One step's metadata (block table, sequence lengths, query starts) is shared by ``--layers`` (48) launches, each with
 its own KV cache tensor (only the window's pages mapped, scattered over >= 6.5 MB per layer, > 256 MB MALL in total)
 and its own queries; us per launch = graph time / launches, median of 5 rounds of 10 replays. Contexts 30K..300K, page
-32 (vLLM's kernel block). ``--baseline`` also times the path vLLM's ROCM_AITER_FA backend runs today for a
-sliding-window verify block (AITER ``unified_attention``, full block table). Each case is checked against
+32 (vLLM's kernel block). ``--baseline`` also times the caller's current path for a sliding-window verify block (the
+``unified_attention`` call of vLLM's ROCM_AITER_FA backend, full block table). Each case is checked against
 ``reference.py`` before timing.
 """
 

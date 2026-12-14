@@ -165,6 +165,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   calls.
 - [`attention/swa_decode_fp8kv_gqa16_d128`](attention/swa_decode_fp8kv_gqa16_d128/README.md): the draft's
   sliding-window decode attention over an fp8 KV cache, 1 or 2 KV heads per GPU (TP4 / TP2).
+- [`attention/swa_decode_bf16kv_gqa8_d128`](attention/swa_decode_bf16kv_gqa8_d128/README.md): Ergo's sliding-window
+  verify attention (window 512, 1-9 rows per request) over a bf16 KV cache, 8 query heads per KV head (TP8).
 - [`attention/norm_rope_fp8_insert_d128_rot64`](attention/norm_rope_fp8_insert_d128_rot64/README.md): the draft's
   norm + RoPE + fp8 KV insert, 1 or 2 KV heads per GPU (TP4 / TP2).
 - [`attention/rope_fp8_kv_insert_h64_d512_rot64`](attention/rope_fp8_kv_insert_h64_d512_rot64/README.md): query RoPE +
