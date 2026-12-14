@@ -41,6 +41,7 @@ NCH = VS // CH  # 8 chunks per shard
 NQ = CH // (NT * 8)  # 2 eight-column loads per thread
 SMAX = 8  # draft steps
 MAX_REQS = 64
+SC1 = 0x10  # agent-scope (cross-XCD) stores / loads
 INF = float("inf")
 NEG_INF_BITS = -8388608
 BIG = 1 << 30
@@ -509,6 +510,205 @@ def compile_gumbel(draft_full: bool):
             buffer_ops.buffer_store(acc + 1, _rsrc(arg_ns), q.req, mask=lane == 0)
             buffer_ops.buffer_store(e, ctr, MAX_REQS + q.req, mask=lane == 0)
             _atomic(cnt_addr, _llvm.AtomicBinOp.xchg, 0)
+
+    @flyc.jit
+    def launch(arg_logits: fx.Int64, arg_draft: fx.Int64, arg_ds: fx.Int64, arg_pos: fx.Int64, arg_cu: fx.Int64,
+               arg_idx: fx.Int64, arg_temp: fx.Int64, arg_dtemp: fx.Int64, arg_seed: fx.Int64, arg_rates: fx.Int64,
+               arg_ws: fx.Int64, arg_ctr: fx.Int64, arg_out: fx.Int64, arg_ns: fx.Int64, i32_reqs: fx.Int32,
+               i32_nspec: fx.Int32, i32_rank: fx.Int32, p0: fx.Int64, p1: fx.Int64, p2: fx.Int64, p3: fx.Int64,
+               p4: fx.Int64, p5: fx.Int64, p6: fx.Int64, p7: fx.Int64, i32_grid: fx.Int32, stream: fx.Stream):
+        kernel(arg_logits, arg_draft, arg_ds, arg_pos, arg_cu, arg_idx, arg_temp, arg_dtemp, arg_seed, arg_rates,
+               arg_ws, arg_ctr, arg_out, arg_ns, i32_reqs, i32_nspec, i32_rank, p0, p1, p2, p3, p4, p5, p6, p7).launch(
+            grid=(fx.Int64(i32_grid), 1, 1), block=(NT, 1, 1), stream=stream)
+
+    return launch
+
+
+F_OFF = WORKSPACE_BYTES  # [MAX_REQS] 128-byte lines: the request's global lse is ready (epoch word)
+FUSED_WORKSPACE_BYTES = F_OFF + MAX_REQS * 128
+
+
+@launcher
+def compile_fused(draft_full: bool):
+    """Both phases in one launch: the chunk workgroups of a request (co-resident, on one XCD) keep their target and
+    draft columns in registers, the last of phase 1 publishes the global lse words and a ready word (the epoch), the
+    others wait on it and scan the same registers."""
+    DV = V if draft_full else VS
+
+    @fx.struct
+    class Shared:
+        red: fx.Array[fx.Int32, 20]
+
+    @flyc.kernel(name="rejection_synthetic_sharded_fused_v262144_ranks8" + ("_dfull" if draft_full else "_dshard"),
+                 known_block_size=[NT, 1, 1])
+    def kernel(arg_logits: fx.Int64, arg_draft: fx.Int64, arg_ds: fx.Int64, arg_pos: fx.Int64, arg_cu: fx.Int64,
+               arg_idx: fx.Int64, arg_temp: fx.Int64, arg_dtemp: fx.Int64, arg_seed: fx.Int64, arg_rates: fx.Int64,
+               arg_ws: fx.Int64, arg_ctr: fx.Int64, arg_out: fx.Int64, arg_ns: fx.Int64, i32_reqs: fx.Int32,
+               i32_nspec: fx.Int32, i32_rank: fx.Int32, p0: fx.Int64, p1: fx.Int64, p2: fx.Int64, p3: fx.Int64,
+               p4: fx.Int64, p5: fx.Int64, p6: fx.Int64, p7: fx.Int64):
+        tx = fx.thread_idx.x
+        wg = fx.block_idx.x
+        smem = fx.SharedAllocator().allocate(Shared).peek()
+        lane = tx % 64
+        wave = _uni(tx // 64)
+        rot = [p0, p1, p2, p3, p4, p5, p6, p7]
+        q = _Req(wg, i32_reqs, lane, (arg_ds, arg_pos, arg_cu, arg_idx, arg_temp, arg_dtemp, arg_seed, arg_rates))
+        wsr = _rsrc(arg_ws, FUSED_WORKSPACE_BYTES)
+        ctr = _rsrc(arg_ctr, 4 * 2 * MAX_REQS)
+        e1 = _uni(I(buffer_ops.buffer_load(ctr, q.req, vec_width=1, dtype=I, cache_modifier=SC1))) + 1
+        pa = Vec(buffer_ops.buffer_load(_rsrc(q.arg_pos), q.row * 2, vec_width=2, dtype=I))
+        pos_lo = _uni(I(pa[0]))
+        temp_eff = q.greedy.select(F(1.0), q.temp)
+        rt = F(1.0) / temp_eff
+        rtd = F(1.0) / q.residual.select(q.dtemp, F(1.0))
+        xr = _rsrc(arg_logits + I64(q.row) * (VS * 2), VS * 2)
+        dcol = (i32_rank * VS) if const_expr(draft_full) else I(0)
+        dstep = q.bonus.select(I(0), q.acc)
+        dr = _rsrc(arg_draft + (I64(q.slot) * i32_nspec + I64(dstep)) * (DV * 2) + I64(dcol) * 2, VS * 2)
+        xs, ds = [], []
+        for qq in range_constexpr(NQ):
+            col = q.ch * CH + qq * (NT * 8) + tx * 8
+            xw = Vec(buffer_ops.buffer_load(xr, col // 2, vec_width=4, dtype=I))
+            dw = Vec(buffer_ops.buffer_load(dr, col // 2, vec_width=4, dtype=I, mask=q.residual))
+            for k in range_constexpr(8):
+                xs.append(_unpack(I(xw[k // 2]), k % 2))
+                ds.append(_unpack(I(dw[k // 2]), k % 2))
+        lse_t, lse_d = F(0.0), F(0.0)
+        cnt_addr = arg_ws + I64(TK_OFF) + I64(q.req) * 128
+        if q.live & q.residual:
+            def ms(vals, sc):
+                m = vals[0] * sc
+                for e_ in vals[1:]:
+                    m = _fmax(m, e_ * sc)
+                ml = (m > F(-INF)).select(m, F(0.0)) * F(LOG2E)
+                s = F(0.0)
+                c = sc * F(LOG2E)
+                for e_ in vals:
+                    s = s + _exp2(fx.math.fma(e_, c, ml * F(-1.0)))
+                return m, s
+
+            t_ = ms(xs, rt)
+            d_ = ms(ds, rtd)
+            for m_ in (1, 2, 4, 8, 16, 32):
+                t_ = _merge(t_, (_xor_lane_any(t_[0], m_, lane), _xor_lane_any(t_[1], m_, lane)))
+                d_ = _merge(d_, (_xor_lane_any(d_[0], m_, lane), _xor_lane_any(d_[1], m_, lane)))
+            smem.red.ptr[wave] = t_[0].bitcast(I)
+            smem.red.ptr[4 + wave] = t_[1].bitcast(I)
+            smem.red.ptr[8 + wave] = d_[0].bitcast(I)
+            smem.red.ptr[12 + wave] = d_[1].bitcast(I)
+            fx.gpu.barrier()
+            t_ = (I(smem.red.ptr[0]).bitcast(F), I(smem.red.ptr[4]).bitcast(F))
+            d_ = (I(smem.red.ptr[8]).bitcast(F), I(smem.red.ptr[12]).bitcast(F))
+            for w_ in range_constexpr(1, 4):
+                t_ = _merge(t_, (I(smem.red.ptr[w_]).bitcast(F), I(smem.red.ptr[4 + w_]).bitcast(F)))
+                d_ = _merge(d_, (I(smem.red.ptr[8 + w_]).bitcast(F), I(smem.red.ptr[12 + w_]).bitcast(F)))
+            buffer_ops.buffer_store(
+                Vec.from_elements([t_[0].bitcast(I), t_[1].bitcast(I), d_[0].bitcast(I), d_[1].bitcast(I)], I),
+                wsr, (P1_OFF // 4) + (q.req * NCH + q.ch) * 4, mask=tx == 0, cache_modifier=SC1)
+            fx.rocdl.s_waitcnt(vmcnt=0)
+            fx.gpu.barrier()
+            if tx == 0:
+                smem.red.ptr[16] = _atomic(cnt_addr, _llvm.AtomicBinOp.add, 1)
+            fx.gpu.barrier()
+            if (I(smem.red.ptr[16]) == NCH - 1) & (wave == 0):
+                pb = lane < NCH
+                pw = Vec(buffer_ops.buffer_load(wsr, (P1_OFF // 4) + (q.req * NCH + lane % NCH) * 4, vec_width=4,
+                                                dtype=I, cache_modifier=SC1))
+                t_ = (pb.select(I(pw[0]), I(NEG_INF_BITS)).bitcast(F), pb.select(I(pw[1]), I(0)).bitcast(F))
+                d_ = (pb.select(I(pw[2]), I(NEG_INF_BITS)).bitcast(F), pb.select(I(pw[3]), I(0)).bitcast(F))
+                for m_ in (1, 2, 4):
+                    t_ = _merge(t_, (_xor_lane_any(t_[0], m_, lane), _xor_lane_any(t_[1], m_, lane)))
+                    d_ = _merge(d_, (_xor_lane_any(d_[0], m_, lane), _xor_lane_any(d_[1], m_, lane)))
+                words = [_readlane(t_[0], I(0)).bitcast(I), _readlane(t_[1], I(0)).bitcast(I),
+                         _readlane(d_[0], I(0)).bitcast(I), _readlane(d_[1], I(0)).bitcast(I)]
+                peers = _ll_exchange(words, rot, i32_rank, R1_OFF, W1, q.req, e1, lane)
+                gt = (words[0].bitcast(F), words[1].bitcast(F))
+                gd = (words[2].bitcast(F), words[3].bitcast(F))
+                for pw_ in peers:
+                    gt = _merge(gt, (pw_[0].bitcast(F), pw_[1].bitcast(F)))
+                    gd = _merge(gd, (pw_[2].bitcast(F), pw_[3].bitcast(F)))
+                lg_t = gt[0] + _log(gt[1])
+                lg_d = gd[0] + _log(gd[1])
+                buffer_ops.buffer_store(Vec.from_elements([lg_t.bitcast(I), lg_d.bitcast(I), e1, I(0)], I), wsr,
+                                        (F_OFF // 4) + q.req * 32, mask=lane == 0, cache_modifier=SC1)
+                buffer_ops.buffer_store(e1, ctr, q.req, mask=lane == 0, cache_modifier=SC1)
+                _atomic(cnt_addr, _llvm.AtomicBinOp.xchg, 0)
+            # every chunk workgroup of the request waits for the published lse (the last one finds it at once)
+            gw = Vec(buffer_ops.buffer_load(wsr, (F_OFF // 4) + q.req * 32, vec_width=4, dtype=I, cache_modifier=SC1))
+            gtag = _uni(I(gw[2]))
+            while gtag != e1:
+                _llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+                gw = Vec(buffer_ops.buffer_load(wsr, (F_OFF // 4) + q.req * 32, vec_width=4, dtype=I,
+                                                cache_modifier=SC1))
+                gtag = _uni(I(gw[2]))
+            lse_t = _uni(I(gw[0])).bitcast(F)
+            lse_d = _uni(I(gw[1])).bitcast(F)
+        h0 = _mix(_mix(_mix(I(0), q.seed_lo), q.seed_hi), pos_lo)
+        nlse_t = lse_t * F(-1.0)
+        nlse_d = lse_d * F(-1.0)
+        gcol0 = i32_rank * VS
+        bv, bi = F(-INF), I(BIG)
+        for qq in range_constexpr(NQ):
+            col = q.ch * CH + qq * (NT * 8) + tx * 8
+            for k in range_constexpr(8):
+                xk = xs[qq * 8 + k]
+                tlp = fx.math.fma(xk, rt, nlse_t)
+                dlp = fx.math.fma(ds[qq * 8 + k], rtd, nlse_d)
+                ratio = _exp(dlp - tlp)
+                res = (ratio < F(1.0)).select(tlp + _log1p_neg(ratio), F(-INF))
+                base = q.residual.select(res, xk * rt)
+                gc = gcol0 + col + k
+                noise = _noise(h0, gc * _i32(0xCC9E2D51))
+                val = q.greedy.select(base, base + noise)
+                better = val > bv
+                bv = better.select(val, bv)
+                bi = better.select(gc, bi)
+        for m in (1, 2, 4, 8, 16, 32):
+            bv, bi = _comb(bv, bi, _xor_lane_any(bv, m, lane), _xor_lane(bi, m, lane))
+        fx.gpu.barrier()
+        smem.red.ptr[wave] = bv.bitcast(I)
+        smem.red.ptr[4 + wave] = bi
+        fx.gpu.barrier()
+        bv = I(smem.red.ptr[0]).bitcast(F)
+        bi = I(smem.red.ptr[4])
+        for w_ in range_constexpr(1, 4):
+            bv, bi = _comb(bv, bi, I(smem.red.ptr[w_]).bitcast(F), I(smem.red.ptr[4 + w_]))
+        buffer_ops.buffer_store(Vec.from_elements([bv.bitcast(I), bi], I), wsr,
+                                (P2_OFF // 4) + (q.req * NCH + q.ch) * 2, mask=(tx == 0) & q.live,
+                                cache_modifier=SC1)
+        fx.rocdl.s_waitcnt(vmcnt=0)
+        fx.gpu.barrier()
+        cnt2 = arg_ws + I64(TK_OFF + MAX_REQS * 128) + I64(q.req) * 128
+        if tx == 0:
+            smem.red.ptr[8] = I(-1)
+        if (tx == 0) & q.live:
+            smem.red.ptr[8] = _atomic(cnt2, _llvm.AtomicBinOp.add, 1)
+        fx.gpu.barrier()
+        if (I(smem.red.ptr[8]) == NCH - 1) & (wave == 0) & q.live:
+            pb = lane < NCH
+            pw = Vec(buffer_ops.buffer_load(wsr, (P2_OFF // 4) + (q.req * NCH + lane % NCH) * 2, vec_width=2,
+                                            dtype=I, cache_modifier=SC1))
+            fv = pb.select(I(pw[0]), I(NEG_INF_BITS)).bitcast(F)
+            fi = pb.select(I(pw[1]), I(BIG))
+            for m in (1, 2, 4):
+                fv, fi = _comb(fv, fi, _xor_lane_any(fv, m, lane), _xor_lane(fi, m, lane))
+            words = [_readlane(fv, I(0)).bitcast(I), _readlane(fi, I(0))]
+            e = _uni(I(buffer_ops.buffer_load(ctr, MAX_REQS + q.req, vec_width=1, dtype=I))) + 1
+            peers = _ll_exchange(words, rot, i32_rank, R2_OFF, W2, q.req, e, lane)
+            gv, gi = words[0].bitcast(F), words[1]
+            for pw_ in peers:
+                gv, gi = _comb(gv, gi, pw_[0].bitcast(F), pw_[1])
+            token = (gi >= V).select(I(0), gi)
+            acc = q.acc
+            tokv = Vec(buffer_ops.buffer_load(q.ds_row, (q.base + lane + 1) * 2, vec_width=2, dtype=I,
+                                              mask=lane < acc))
+            lo = (lane < acc).select(I(tokv[0]), (lane == acc).select(token, I(-1)))
+            outr = _rsrc(arg_out)
+            buffer_ops.buffer_store(Vec.from_elements([lo, (lo < 0).select(I(-1), I(0))], I), outr,
+                                    (q.req * (i32_nspec + 1) + lane) * 2, mask=lane < i32_nspec + 1)
+            buffer_ops.buffer_store(acc + 1, _rsrc(arg_ns), q.req, mask=lane == 0)
+            buffer_ops.buffer_store(e, ctr, MAX_REQS + q.req, mask=lane == 0)
+            _atomic(cnt2, _llvm.AtomicBinOp.xchg, 0)
 
     @flyc.jit
     def launch(arg_logits: fx.Int64, arg_draft: fx.Int64, arg_ds: fx.Int64, arg_pos: fx.Int64, arg_cu: fx.Int64,
