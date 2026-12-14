@@ -7,7 +7,7 @@ from amd_kernels.warm_up import entry
 from .kernel import H, compile_aux_hidden_store
 
 # (rows per workgroup, cache modifier) by row count; measured: benchmarks/decoder/aux_hidden_store_bf16_h8192
-SMALL, LARGE, LARGE_FROM = (2, 0), (1, 2), 1024
+CONFIGS = ((0, (1, 0)), (256, (2, 0)), (1024, (1, 2)))
 
 
 def _run_compiled(exe, *args):
@@ -21,7 +21,7 @@ def _run_compiled(exe, *args):
 
 
 def config_for(m):
-    return LARGE if m >= LARGE_FROM else SMALL
+    return [c for lo, c in CONFIGS if m >= lo][-1]
 
 
 def _aux_hidden_store(src, dst, config=None):
@@ -36,7 +36,7 @@ def _aux_hidden_store(src, dst, config=None):
 
 
 aux_hidden_store = entry("decoder/aux_hidden_store_bf16_h8192", mode=lambda src, dst, **kw: kw.get("config"),
-                         sizes=lambda mode: (1, LARGE_FROM),
+                         sizes=lambda mode: tuple(max(1, lo) for lo, _ in CONFIGS),
                          inputs=lambda mode, n, src, dst, **kw: ((torch.zeros(n, H, device=src.device),
                                                                   torch.empty(n, H, dtype=torch.bfloat16,
                                                                               device=src.device)), kw))(_aux_hidden_store)
@@ -46,7 +46,8 @@ safe."""
 
 
 def warmup_aux_hidden_store(device=None) -> None:
-    """Compile both row-count configs before graph capture."""
-    for m in (1, LARGE_FROM):
+    """Compile every row-count config before graph capture."""
+    for lo, _ in CONFIGS:
+        m = max(1, lo)
         _aux_hidden_store(torch.zeros(m, H, device=device or "cuda"),
                           torch.empty(m, H, dtype=torch.bfloat16, device=device or "cuda"))
