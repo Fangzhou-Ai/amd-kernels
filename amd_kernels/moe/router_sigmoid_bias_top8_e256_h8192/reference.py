@@ -98,6 +98,16 @@ def sort_reference(topk_ids: torch.Tensor, topk_weights: torch.Tensor, block_m: 
     return ids[:ms], wts[:ms], eids, padded.sum().view(1).int()
 
 
+def shuffle_weight(w: torch.Tensor) -> torch.Tensor:
+    """The gate in the kernels' layout [16-row fragment, 32-K step, lane, 8] (lane = 16 * (k // 8 % 4) + row % 16),
+    as [256, 8192] (a bit-exact permutation, made once at load)."""
+    return w.view(E // 16, 16, H // 32, 4, 8).permute(0, 2, 3, 1, 4).contiguous().view(E, H)
+
+
+def unshuffle_weight(ws: torch.Tensor) -> torch.Tensor:
+    return ws.view(E // 16, H // 32, 4, 16, 8).permute(0, 3, 1, 2, 4).contiguous().view(E, H)
+
+
 def router_reference(x, w, bias, routed_scaling_factor=1.0):
     """(weights, ids, logits) for bf16 x [M, 8192], bf16 w [256, 8192], fp32 bias [256]."""
     logits = logits_reference(x, w)

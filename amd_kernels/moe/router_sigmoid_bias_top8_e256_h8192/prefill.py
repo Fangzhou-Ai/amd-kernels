@@ -31,14 +31,15 @@ from amd_kernels.warm_up import launcher
 
 from .reference import E, H, NE, TOPK
 
-BM = 64
+TT = 64  # rows of a count-table tile (``sort.TT``)
 NB = H // 64
-R = 8  # activation ring slots (64-K blocks)
-SLOT = 4 * 2048
-P = 2  # weight blocks in flight beyond the one consumed (also the loop unroll)
-PER = 2 + 8  # VMEM ops a wave issues per block
+NWC = 4  # compute waves; one more wave streams the activations
 LS = 260  # logits row stride (words)
-LDS_BYTES = max(R * SLOT, BM * LS * 4)
+
+
+def ring(bm: int) -> int:
+    """Activation ring slots of 64-K blocks: the producer's vmcnt (6 bits) bounds the DMAs in flight."""
+    return min(8, 63 // (bm // 8) + 2)
 NEG_LOG2E = -1.44269504088896340736
 NT_LOAD = 2  # nontemporal: the activation rows are read once
 
@@ -72,6 +73,26 @@ def _fp8(old, a, b, scale, hi):
                               [llvm.bitcast(ty, _raw(old)), _raw(a), _raw(b), _raw(scale), fx.Boolean(hi).ir_value()],
                               [], [])
     return fx.Int32(llvm.bitcast(T.i32, res))
+
+
+def _fp8_bf16(old, packed, scale, hi):
+    """v_cvt_scalef32_pk_fp8_bf16: the two bf16 of ``packed`` / ``scale`` -> 2 e4m3 into a half of ``old``."""
+    ty = ir.VectorType.get([2], ir.IntegerType.get_signless(16))
+    bf = ir.VectorType.get([2], ir.BF16Type.get())
+    res = llvm.call_intrinsic(ty, "llvm.amdgcn.cvt.scalef32.pk.fp8.bf16",
+                              [llvm.bitcast(ty, _raw(old)), llvm.bitcast(bf, _raw(fx.Int32(packed))), _raw(scale),
+                               fx.Boolean(hi).ir_value()], [], [])
+    return fx.Int32(llvm.bitcast(T.i32, res))
+
+
+def _pk_umax16(a, b):
+    ty = ir.VectorType.get([2], ir.IntegerType.get_signless(16))
+    r = llvm.call_intrinsic(ty, "llvm.umax.v2i16", [llvm.bitcast(ty, _raw(a)), llvm.bitcast(ty, _raw(b))], [], [])
+    return fx.Int32(llvm.bitcast(T.i32, r))
+
+
+def _umax(a, b):
+    return (fx.Uint32(a) > fx.Uint32(b)).select(fx.Int32(a), fx.Int32(b))
 
 
 def _lds_atomic_add(byte_addr, value):
@@ -125,18 +146,25 @@ def top8_merge(vals, ids, dist):
 
 @functools.cache
 @launcher
-def compile_route_prefill(skel: int = 0):
-    """``skel`` bits (floor measurements, outputs meaningless): 1 no MFMAs / quant, 2 no epilogue."""
+def compile_route_prefill(skel: int = 0, P: int = 3, BM: int = 64):
+    """``skel`` bits (floor measurements, outputs meaningless): 1 no MFMAs, 4 no quant, 32 no top-8."""
+
+    MF = BM // 16  # row fragments
+    QF = MF // NWC  # row fragments a wave quantizes
+    R = ring(BM)
+    SLOT = MF * 2048
+    LDS_BYTES = max(R * SLOT, BM * LS * 4)
 
     @fx.struct
     class Shared:
         buf: fx.Array[fx.Uint8, LDS_BYTES, 16]
         bias: fx.Array[fx.Float32, E, 16]
-        cnt: fx.Array[fx.Int32, NE + 1, 16]
+        cnt: fx.Array[fx.Int32, (BM // TT) * (NE + 1), 16]
 
-    name = f"moe_route_prefill_e{E}_h{H}_top{TOPK}_bm{BM}" + (f"_skel{skel}" if skel else "")
+    STORES = 0 if skel & 4 else 3 * QF  # quant stores of a block (gfx9 counts stores in vmcnt)
+    name = f"moe_route_prefill_e{E}_h{H}_top{TOPK}_bm{BM}_p{P}" + (f"_skel{skel}" if skel else "")
 
-    @flyc.kernel(name=name, known_block_size=[256, 1, 1])
+    @flyc.kernel(name=name, known_block_size=[64 * (NWC + 1), 1, 1])
     def kernel(arg_x: fx.Int64, arg_w: fx.Int64, arg_bias: fx.Int64, arg_xq: fx.Int64, arg_xs: fx.Int64,
                arg_tw: fx.Int64, arg_tid: fx.Int64, arg_cnt: fx.Int64, i32_m: fx.Int32, i32_eoff: fx.Int32,
                i32_scale: fx.Int32):
@@ -149,179 +177,200 @@ def compile_route_prefill(skel: int = 0):
         l16 = lane % 16
         r8 = lane // 8
         row0 = bid * BM
-        xr = buffer_ops.create_buffer_resource_from_addr(arg_x, num_records_bytes=i32_m * (H * 2))
-        wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=E * H * 2)
         lds_base = fx.Int32(fx.ptrtoint(smem.buf.ptr))
         bias_base = fx.Int32(fx.ptrtoint(smem.bias.ptr))
         cnt_base = fx.Int32(fx.ptrtoint(smem.cnt.ptr))
+        NA = 4 * MF
+        acc = [Vec.filled(4, 0.0, fx.Float32) for _ in range_constexpr(NA)]
 
-        br = buffer_ops.create_buffer_resource_from_addr(arg_bias, num_records_bytes=E * 4)
-        smem.bias.ptr[tx] = fx.Float32(buffer_ops.buffer_load(br, tx, vec_width=1, dtype=fx.Float32))
-        if tx < NE + 1:
+        if tx < E:
+            br = buffer_ops.create_buffer_resource_from_addr(arg_bias, num_records_bytes=E * 4)
+            smem.bias.ptr[tx] = fx.Float32(buffer_ops.buffer_load(br, tx, vec_width=1, dtype=fx.Float32))
+        if tx < (BM // TT) * (NE + 1):
             smem.cnt.ptr[tx] = 0
 
-        x_src, x_dst = [], []
-        for i in range_constexpr(2):
-            d = wave + 4 * i
-            jx = d % 2
-            row = row0 + (d // 2) * 16 + jx * 8 + r8
-            row = (row < i32_m).select(row, i32_m - 1)
-            pc = (lane % 8) ^ ((r8 // 2) + jx * 4)
-            x_src.append(row * (H * 2) + pc * 16)
-            x_dst.append(d * 1024)
-        aux_x = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), NT_LOAD)
+        if wave == NWC:
+            # the producer wave: the activation ring, R - 1 blocks ahead (its vmcnt counts its DMAs alone)
+            xr = buffer_ops.create_buffer_resource_from_addr(arg_x, num_records_bytes=i32_m * (H * 2))
+            aux_x = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), NT_LOAD)
+            x_src = []
+            for d in range_constexpr(2 * MF):
+                row = row0 + (d // 2) * 16 + (d % 2) * 8 + r8
+                row = (row < i32_m).select(row, i32_m - 1)
+                x_src.append(row * (H * 2) + ((lane % 8) ^ ((r8 // 2) + (d % 2) * 4)) * 16)
 
-        def dma(blk):
-            blk = (blk < NB).select(blk, fx.Int32(NB - 1))
-            for i in range_constexpr(2):
-                dd = fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_base + (blk % R) * SLOT + x_dst[i]))
-                lp = fx.to_llvm_ptr(fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(dd)))
-                _rocdl_ods.raw_ptr_buffer_load_async_lds(
-                    xr, lp, fx.Int32(16).ir_value(), fx.Int32(x_src[i]).ir_value(),
-                    fx.Int32(blk * 128).ir_value(), fx.Int32(0).ir_value(), aux=aux_x)
+            def dma(blk):
+                blk = (blk < NB).select(blk, fx.Int32(NB - 1))
+                for d in range_constexpr(2 * MF):
+                    dd = fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_base + (blk % R) * SLOT + d * 1024))
+                    lp = fx.to_llvm_ptr(fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(dd)))
+                    _rocdl_ods.raw_ptr_buffer_load_async_lds(
+                        xr, lp, fx.Int32(16).ir_value(), fx.Int32(x_src[d]).ir_value(),
+                        fx.Int32(blk * 128).ir_value(), fx.Int32(0).ir_value(), aux=aux_x)
 
-        w_off = [[((64 * wave + 16 * i + l16) * (H * 2) + kk * 64 + g * 16) // 4 for kk in range_constexpr(2)]
-                 for i in range_constexpr(4)]
-
-        def wload(blk):
-            blk = (blk < NB).select(blk, fx.Int32(NB - 1))
-            return [Vec(buffer_ops.buffer_load(wr, w_off[i][kk] + blk * 32, vec_width=4, dtype=fx.Int32))
-                    for i in range_constexpr(4) for kk in range_constexpr(2)]
-
-        r8r = l16 % 8
-        hh = l16 // 8
-        rd_off = [hh * 1024 + (r8r * 8 + ((kk * 4 + g) ^ ((r8r // 2) + hh * 4))) * 16 for kk in range_constexpr(2)]
-
-        def rd(blk, m, kk):
-            p = _lds_ptr(lds_base + (blk % R) * SLOT + m * 2048 + rd_off[kk])
-            return Vec(llvm.load(T.vec(4, T.i32), p, alignment=16))
-
-        xqr = buffer_ops.create_buffer_resource_from_addr(arg_xq, num_records_bytes=i32_m * H)
-        xsr = buffer_ops.create_buffer_resource_from_addr(arg_xs, num_records_bytes=i32_m * (H // 32))
-        qrow = row0 + wave * 16 + l16
-        qok = qrow < i32_m
-
-        def quant(xv, blk, kk):
-            v = []
-            for j in range_constexpr(4):
-                dw = fx.Int32(xv[0][j])
-                for m in range_constexpr(1, 4):
-                    dw = (wave == m).select(fx.Int32(xv[m][j]), dw)
-                v += [(dw << 16).bitcast(fx.Float32), (dw & fx.Int32(-65536)).bitcast(fx.Float32)]
-            amax = fx.math.absf(v[0])
-            for j in range_constexpr(1, 8):
-                z = fx.math.absf(v[j])
-                amax = (amax > z).select(amax, z)
-            for sh in (16, 32):
-                z = amax.shuffle_xor(sh, 64)
-                amax = (amax > z).select(amax, z)
-            e = _e8m0(amax)
-            scale = (e << 23).bitcast(fx.Float32)
-            lo = _fp8(_fp8(fx.Int32(0), v[0], v[1], scale, False), v[2], v[3], scale, True)
-            hi = _fp8(_fp8(fx.Int32(0), v[4], v[5], scale, False), v[6], v[7], scale, True)
-            k0 = blk * 64 + kk * 32 + g * 8
-            buffer_ops.buffer_store(Vec.from_elements([lo, hi], fx.Int32), xqr, qrow * H + k0, offset_is_bytes=True,
-                                    mask=qok)
-            buffer_ops.buffer_store(e.to(fx.Int8), xsr, qrow * (H // 32) + blk * 2 + kk, offset_is_bytes=True,
-                                    mask=qok & (g == 0))
-
-        def block(blk, wcur, acc):
-            fx.rocdl.s_waitcnt(lgkmcnt=0, vmcnt=(P - 1) * PER)
+            for j in range_constexpr(R - 1 if not skel & 64 else 0):
+                dma(fx.Int32(j))
+            for it, _old in range(fx.Index(0), fx.Index(NB), fx.Index(1), init=[fx.as_ir_value(fx.Int32(0))]):
+                fx.rocdl.s_waitcnt(vmcnt=(R - 2) * 2 * MF)
+                if const_expr(not skel & 128):
+                    _barrier()
+                if const_expr(not skel & 64):
+                    dma(fx.Int32(it) + R - 1)
+                _ = yield [fx.as_ir_value(fx.Int32(0))]
+            fx.rocdl.s_waitcnt(vmcnt=0)
             _barrier()
-            fx.rocdl.sched_barrier(0)
-            dma(blk + R - 1)
-            wnext = wload(blk + P)
-            fx.rocdl.sched_barrier(0)
-            out = list(acc)
-            for kk in range_constexpr(2):
-                xv = [rd(blk, m, kk) for m in range_constexpr(4)]
-                if const_expr(not skel & 1):
-                    for i in range_constexpr(4):
-                        a = wcur[i * 2 + kk].bitcast(fx.BFloat16)
-                        for m in range_constexpr(4):
-                            out[i * 4 + m] = Vec(fx.rocdl.mfma_f32_16x16x32_bf16(
-                                Vec.make_type(4, fx.Float32), [a, xv[m].bitcast(fx.BFloat16), out[i * 4 + m], 0, 0, 0]))
-                    quant(xv, blk, kk)
-            return out, wnext
+            _barrier()
+        else:
+            wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=E * H * 2)
+            # shuffled weights ([16-row fragment, 32-K step, lane, 8]): one load is 1 KB contiguous
+            w_off = [[(((4 * wave + i) * (H // 32) + kk) * 1024 + lane * 16) // 4 for kk in range_constexpr(2)]
+                     for i in range_constexpr(4)]
 
-        for b in range_constexpr(R - 2):
-            dma(fx.Int32(b))
-        w0 = wload(fx.Int32(0))
-        dma(fx.Int32(R - 2))
-        w1 = wload(fx.Int32(1))
-        acc0 = [Vec.filled(4, 0.0, fx.Float32) for _ in range_constexpr(16)]
-        init = [fx.as_ir_value(v) for v in acc0 + w0 + w1]
-        result = init
-        for it, old in range(fx.Index(0), fx.Index(NB // 2), fx.Index(1), init=init):
-            acc = [Vec(old[k]) for k in range_constexpr(16)]
-            wa = [Vec(old[16 + k]) for k in range_constexpr(8)]
-            wb = [Vec(old[24 + k]) for k in range_constexpr(8)]
-            blk = fx.Int32(it) * 2
-            acc, wc = block(blk, wa, acc)
-            acc, wd = block(blk + 1, wb, acc)
-            result = yield [fx.as_ir_value(v) for v in acc + wc + wd]
-        acc = [Vec(result[k]) for k in range_constexpr(16)]
-        fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
-        _barrier()
-        if const_expr(not skel & 2):
+            def wload(blk):
+                blk = (blk < NB).select(blk, fx.Int32(NB - 1))
+                return [Vec(buffer_ops.buffer_load(wr, w_off[i][kk] + blk * 512, vec_width=4, dtype=fx.Int32))
+                        for i in range_constexpr(4) for kk in range_constexpr(2)]
+
+            r8r = l16 % 8
+            hh = l16 // 8
+            rd_off = [hh * 1024 + (r8r * 8 + ((kk * 4 + g) ^ ((r8r // 2) + hh * 4))) * 16 for kk in range_constexpr(2)]
+
+            def rd(blk, m, kk):
+                p = _lds_ptr(lds_base + (blk % R) * SLOT + m * 2048 + rd_off[kk])
+                return Vec(llvm.load(T.vec(4, T.i32), p, alignment=16))
+
+            xqr = buffer_ops.create_buffer_resource_from_addr(arg_xq, num_records_bytes=i32_m * H)
+            xsr = buffer_ops.create_buffer_resource_from_addr(arg_xs, num_records_bytes=i32_m * (H // 32))
+            def quant(xw, blk, kk, qrow):
+                """MXFP8 of the 32 columns the lane group holds (8 bf16 a lane): amax on the packed magnitudes."""
+                mags = [fx.Int32(xw[j]) & fx.Int32(0x7FFF7FFF) for j in range_constexpr(4)]
+                mx = _pk_umax16(_pk_umax16(mags[0], mags[1]), _pk_umax16(mags[2], mags[3]))
+                mx = _umax(mx & 0xFFFF, (mx >> 16) & 0xFFFF)
+                for sh in (16, 32):
+                    mx = _umax(mx, mx.shuffle_xor(sh, 64))
+                e = _e8m0((mx << 16).bitcast(fx.Float32))
+                scale = (e << 23).bitcast(fx.Float32)
+                lo = _fp8_bf16(_fp8_bf16(fx.Int32(0), xw[0], scale, False), xw[1], scale, True)
+                hi = _fp8_bf16(_fp8_bf16(fx.Int32(0), xw[2], scale, False), xw[3], scale, True)
+                k0 = blk * 64 + kk * 32 + g * 8
+                buffer_ops.buffer_store(Vec.from_elements([lo, hi], fx.Int32), xqr, qrow * H + k0, offset_is_bytes=True,
+                                        mask=qrow < i32_m)
+                return e
+
+            def block(blk, wcur, acc):
+                fx.rocdl.s_waitcnt(lgkmcnt=0, vmcnt=STORES + (P - 1) * (8 + STORES))
+                if const_expr(not skel & 128):
+                    _barrier()
+                fx.rocdl.sched_barrier(0)
+                wnext = wload(blk + P)
+                fx.rocdl.sched_barrier(0)
+                out = list(acc)
+                es = []
+                for kk in range_constexpr(2):
+                    xv = [rd(blk, m, kk) for m in range_constexpr(MF)]
+                    xw = [rd(blk, wave + NWC * f, kk) for f in range_constexpr(QF)] if const_expr(not skel & 4) else None
+                    if const_expr(not skel & 1):
+                        for i in range_constexpr(4):
+                            a = wcur[i * 2 + kk].bitcast(fx.BFloat16)
+                            for m in range_constexpr(MF):
+                                out[i * MF + m] = Vec(fx.rocdl.mfma_f32_16x16x32_bf16(
+                                    Vec.make_type(4, fx.Float32), [a, xv[m].bitcast(fx.BFloat16), out[i * MF + m], 0, 0, 0]))
+                    else:
+                        for m in range_constexpr(4):
+                            out[m] = Vec.from_elements([fx.Float32(out[m][j]) + (fx.Int32(xv[m][j]) ^ fx.Int32(wcur[m][j])).bitcast(fx.Float32)
+                                                        for j in range_constexpr(4)], fx.Float32)
+                    if const_expr(not skel & 4):
+                        es.append([quant(xw[f], blk, kk, row0 + (wave + NWC * f) * 16 + l16) for f in range_constexpr(QF)])
+                if const_expr(not skel & 4):
+                    for f in range_constexpr(QF):
+                        qrow = row0 + (wave + NWC * f) * 16 + l16
+                        buffer_ops.buffer_store((es[0][f] | (es[1][f] << 8)).to(fx.Int16), xsr, qrow * (H // 32) + blk * 2,
+                                                offset_is_bytes=True, mask=(qrow < i32_m) & (g == 0))
+                return out, wnext
+
+            # weights P blocks ahead; unrolled by P + 1: the block that loads a weight set is the one whose set it
+            # replaces, so the carried sets come back in their own registers (copies would wait for the loads)
+            wpre = [wload(fx.Int32(j)) for j in range_constexpr(P)]
+            init = [fx.as_ir_value(v) for v in acc + sum(wpre, [])]
+            result = init
+            U = P + 1
+            for it, old in range(fx.Index(0), fx.Index(NB // U), fx.Index(1), init=init):
+                acc = [Vec(old[k]) for k in range_constexpr(NA)]
+                cur = {j: [Vec(old[NA + 8 * j + k]) for k in range_constexpr(8)] for j in range_constexpr(P)}
+                blk = fx.Int32(it) * U
+                for j in range_constexpr(U):
+                    acc, cur[j + P] = block(blk + j, cur[j], acc)
+                result = yield [fx.as_ir_value(v) for v in acc + sum([cur[U + j] for j in range_constexpr(P)], [])]
+            acc = [Vec(result[k]) for k in range_constexpr(NA)]
+            cur = {j: [Vec(result[NA + 8 * j + k]) for k in range_constexpr(8)] for j in range_constexpr(P)}
+            for j in range_constexpr(NB % U):
+                acc, cur[j + P] = block(fx.Int32(NB - NB % U + j), cur[j], acc)
+            fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
+            _barrier()
             # logits -> LDS: lane (g, l16) of fragment (i, m) holds experts 64 wave + 16 i + 4 g + j of row 16 m + l16
             for i in range_constexpr(4):
-                for m in range_constexpr(4):
+                for m in range_constexpr(MF):
                     addr = lds_base + ((m * 16 + l16) * LS + 64 * wave + 16 * i + 4 * g) * 4
-                    llvm.store(_raw(acc[i * 4 + m]), _lds_ptr(addr), alignment=16)
+                    llvm.store(_raw(acc[i * MF + m]), _lds_ptr(addr), alignment=16)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             _barrier()
-            t = tx // 4
-            q = tx % 4
-            vals = [fx.Float32(float("-inf"))] * TOPK
-            ids = [fx.Int32(E)] * TOPK
-            for i in range_constexpr(16):
-                e0 = 4 * (q + 4 * i)
-                lg = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(lds_base + (t * LS + e0) * 4), alignment=16))
-                bv = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(bias_base + e0 * 4), alignment=16))
-                for j in range_constexpr(4):
-                    c = sigmoid(fx.Float32(lg[j])) + fx.Float32(bv[j])
-                    vals, ids = top8_insert(vals, ids, c, e0 + j)
-            vals, ids = top8_merge(vals, ids, 1)
-            vals, ids = top8_merge(vals, ids, 2)
-            sg = [sigmoid(fx.Float32(llvm.load(T.f32, _lds_ptr(lds_base + (t * LS + ids[k]) * 4))))
-                  for k in range_constexpr(TOPK)]
-            total = sg[0]
-            for k in range_constexpr(1, TOPK):
-                total = total + sg[k]
-            mul = i32_scale.bitcast(fx.Float32) / total
-            wts = [s * mul for s in sg]
-            row = row0 + t
-            ok = row < i32_m
-            ow, oi = [], []
-            for h in range_constexpr(2):
-                wsel, isel = wts[h], ids[h]
-                for qq in range_constexpr(1, 4):
-                    wsel = (q == qq).select(wts[2 * qq + h], wsel)
-                    isel = (q == qq).select(ids[2 * qq + h], isel)
-                ow.append(wsel)
-                oi.append(isel)
-            out_bytes = i32_m * (TOPK * 4)
-            twr = buffer_ops.create_buffer_resource_from_addr(arg_tw, num_records_bytes=out_bytes)
-            tir = buffer_ops.create_buffer_resource_from_addr(arg_tid, num_records_bytes=out_bytes)
-            off = (row * TOPK + 2 * q) * 4
-            buffer_ops.buffer_store(Vec.from_elements([ow[0].bitcast(fx.Int32), ow[1].bitcast(fx.Int32)], fx.Int32), twr,
-                                    off, offset_is_bytes=True, mask=ok)
-            buffer_ops.buffer_store(Vec.from_elements(oi, fx.Int32), tir, off, offset_is_bytes=True, mask=ok)
-            for h in range_constexpr(2):
-                le = oi[h] - i32_eoff
-                loc = ok & (le >= 0) & (le < NE)
-                _lds_atomic_add(cnt_base + loc.select(le, fx.Int32(NE)) * 4, 1)
-            fx.rocdl.s_waitcnt(lgkmcnt=0)
-            _barrier()
-            cr = buffer_ops.create_buffer_resource_from_addr(arg_cnt, num_records_bytes=(bid + 1) * (NE * 4))
-            buffer_ops.buffer_store(fx.Int32(smem.cnt.ptr[tx % NE]), cr, bid * NE + tx, mask=tx < NE)
+        if const_expr(not skel & 32):
+            for ps in range_constexpr(BM // TT):
+              if tx < 64 * NWC:
+                t = tx // 4 + TT * ps
+                q = tx % 4
+                vals = [fx.Float32(float("-inf"))] * TOPK
+                ids = [fx.Int32(E)] * TOPK
+                for i in range_constexpr(16):
+                    e0 = 4 * (q + 4 * i)
+                    lg = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(lds_base + (t * LS + e0) * 4), alignment=16))
+                    bv = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(bias_base + e0 * 4), alignment=16))
+                    for j in range_constexpr(4):
+                        c = sigmoid(fx.Float32(lg[j])) + fx.Float32(bv[j])
+                        vals, ids = top8_insert(vals, ids, c, e0 + j)
+                vals, ids = top8_merge(vals, ids, 1)
+                vals, ids = top8_merge(vals, ids, 2)
+                sg = [sigmoid(fx.Float32(llvm.load(T.f32, _lds_ptr(lds_base + (t * LS + ids[k]) * 4))))
+                      for k in range_constexpr(TOPK)]
+                total = sg[0]
+                for k in range_constexpr(1, TOPK):
+                    total = total + sg[k]
+                mul = i32_scale.bitcast(fx.Float32) / total
+                wts = [s * mul for s in sg]
+                row = row0 + t
+                ok = row < i32_m
+                ow, oi = [], []
+                for h in range_constexpr(2):
+                    wsel, isel = wts[h], ids[h]
+                    for qq in range_constexpr(1, 4):
+                        wsel = (q == qq).select(wts[2 * qq + h], wsel)
+                        isel = (q == qq).select(ids[2 * qq + h], isel)
+                    ow.append(wsel)
+                    oi.append(isel)
+                out_bytes = i32_m * (TOPK * 4)
+                twr = buffer_ops.create_buffer_resource_from_addr(arg_tw, num_records_bytes=out_bytes)
+                tir = buffer_ops.create_buffer_resource_from_addr(arg_tid, num_records_bytes=out_bytes)
+                off = (row * TOPK + 2 * q) * 4
+                buffer_ops.buffer_store(Vec.from_elements([ow[0].bitcast(fx.Int32), ow[1].bitcast(fx.Int32)], fx.Int32), twr,
+                                        off, offset_is_bytes=True, mask=ok)
+                buffer_ops.buffer_store(Vec.from_elements(oi, fx.Int32), tir, off, offset_is_bytes=True, mask=ok)
+                for h in range_constexpr(2):
+                    le = oi[h] - i32_eoff
+                    loc = ok & (le >= 0) & (le < NE)
+                    _lds_atomic_add(cnt_base + (ps * (NE + 1) + loc.select(le, fx.Int32(NE))) * 4, 1)
+        fx.rocdl.s_waitcnt(lgkmcnt=0)
+        _barrier()
+        if const_expr(not skel & 32):
+            cr = buffer_ops.create_buffer_resource_from_addr(arg_cnt, num_records_bytes=((i32_m + TT - 1) // TT) * (NE * 4))
+            for ps in range_constexpr(BM // TT):
+                buffer_ops.buffer_store(fx.Int32(smem.cnt.ptr[ps * (NE + 1) + tx % NE]), cr, (bid * (BM // TT) + ps) * NE + tx,
+                                        mask=tx < NE)
 
     @flyc.jit
     def launch(arg_x: fx.Int64, arg_w: fx.Int64, arg_bias: fx.Int64, arg_xq: fx.Int64, arg_xs: fx.Int64,
                arg_tw: fx.Int64, arg_tid: fx.Int64, arg_cnt: fx.Int64, i32_m: fx.Int32, i32_eoff: fx.Int32,
                i32_scale: fx.Int32, stream: fx.Stream):
         kernel(arg_x, arg_w, arg_bias, arg_xq, arg_xs, arg_tw, arg_tid, arg_cnt, i32_m, i32_eoff, i32_scale).launch(
-            grid=((i32_m + BM - 1) // BM, 1, 1), block=(256, 1, 1), stream=stream)
+            grid=((i32_m + BM - 1) // BM, 1, 1), block=(64 * (NWC + 1), 1, 1), stream=stream)
 
     return launch
