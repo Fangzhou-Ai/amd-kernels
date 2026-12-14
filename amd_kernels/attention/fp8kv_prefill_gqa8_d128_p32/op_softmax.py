@@ -9,6 +9,7 @@ import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
+from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as as_mlir_value
 
 from .pipeline import (
@@ -213,3 +214,30 @@ class DualwaveFp8SoftmaxHelper(DualwaveFp8KernelContext):
             return (o_out, m_out, l_out)
 
         return _run(v_o, m_row, l_row, m_tile_max)
+
+    def lazy_correct_o_vec_l(self, v_o, m_row, v_l, m_tile_max):
+        """``lazy_correct_o`` with the row sum held as an MFMA accumulator (rescaled like O)."""
+
+        @flyc.jit
+        def _run(v_o, m_row, v_l, m_tile_max):
+            m_diff_scaled = (m_tile_max - m_row) * self.c_logit_scale
+            below = fx.Float32(m_diff_scaled) <= self.c_rescale_thr_f
+            ballot = rocdl.ballot(T.i64, as_mlir_value(below))
+            all_below = (fx.Int64(ballot) == fx.Int64(_read_exec_i64())).ir_value()
+            all_below = llvm.intr_expect(all_below, fx.Boolean(True).ir_value())
+            o_out = [as_mlir_value(v_o[dc]) for dc in range_constexpr(self.traits.D_CHUNKS)]
+            m_out = as_mlir_value(m_row)
+            l_out = as_mlir_value(v_l)
+            if fx.Boolean(all_below):
+                pass
+            else:
+                m_new, corr = self.rescale_from_tile_max(m_row, m_tile_max)
+                accs = list(v_o) + [v_l]
+                scale_vec = fx.full(16, fx.Float32(corr), fx.Float32)
+                accs = [as_mlir_value(Vec(a) * scale_vec) for a in accs]
+                o_out = accs[: self.traits.D_CHUNKS]
+                l_out = accs[self.traits.D_CHUNKS]
+                m_out = self.anchor_scalar_f32(m_new)
+            return (o_out, m_out, l_out)
+
+        return _run(v_o, m_row, v_l, m_tile_max)

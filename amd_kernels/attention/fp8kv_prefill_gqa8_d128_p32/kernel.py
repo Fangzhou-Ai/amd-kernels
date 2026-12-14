@@ -9,6 +9,7 @@ import flydsl.expr as fx
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
+from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 
@@ -48,6 +49,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
     num_kv_splits=1,
     block_m=256,
     return_lse=False,
+    rowsum_mfma=True,
 ):
     """Build the gfx950 dual-wave fp8 launcher (dense, packed varlen, or split-K)."""
     gpu_arch = get_hip_arch()
@@ -185,17 +187,25 @@ def build_flash_attn_dualwave_swp_fp8_module(
             rocdl.s_barrier()
             rocdl.sched_barrier(0)
 
+        # The row sum rides the PV MFMA: an all-ones (e4m3 1.0) A operand sums the e4m3 P
+        # columns into a 17th accumulator, which takes VALU adds and lane swaps off the
+        # softmax (the VALU-bound phase).
+        ones = fx.full(8, 0x38383838, fx.Int32)
+
         def _softmax_part(v_s, l_row, m_new):
             v_s = softmax_helper.sub_m(v_s, m_new)
             v_p = softmax_helper.exp2(v_s, 0)
             v_p = softmax_helper.exp2(v_p, 16)
-            l_row = softmax_helper.reduce_sum(l_row, v_p)
+            if const_expr(not rowsum_mfma):
+                l_row = softmax_helper.reduce_sum(l_row, v_p)
             v_p = gemm_helper.cast_p_fp8_direct(v_p)
             return v_p, l_row
 
-        def _pv_part(v_p, v_v, v_o):
+        def _pv_part(v_p, v_v, v_o, l_row):
             v_o = gemm_helper.pv(v_p, v_v, v_o)
-            return softmax_helper.anchor_v_o(v_o)
+            if const_expr(rowsum_mfma):
+                l_row = gemm_helper._mfma_acc_fp8_wide(_raw(Vec(ones)), v_p, l_row)
+            return softmax_helper.anchor_v_o(v_o), l_row
 
         def _mask_sub(v_s, tile_idx):
             if const_expr(traits.CAUSAL):
@@ -208,6 +218,8 @@ def build_flash_attn_dualwave_swp_fp8_module(
             return v_s_a, v_s_b
 
         def _correct_o(v_o, m_row, l_row, m_tile):
+            if const_expr(rowsum_mfma):
+                return softmax_helper.lazy_correct_o_vec_l(v_o, m_row, l_row, m_tile)
             if const_expr(traits.DUALWAVE_SWP_LAZY_RESCALE):
                 return softmax_helper.lazy_correct_o(v_o, m_row, l_row, m_tile)
             m_new, corr = softmax_helper.rescale_from_tile_max(m_row, m_tile)
@@ -263,11 +275,12 @@ def build_flash_attn_dualwave_swp_fp8_module(
         # the epilogue, so with -inf that multiply yields a garbage register and
         # the fully-masked row's LSE comes out NaN instead of -inf.
         m_row = ctx.c_neg_floor
-        l_row = ctx.c_zero_f
+        l_row = ctx.c_zero_v16f32 if const_expr(rowsum_mfma) else ctx.c_zero_f
         v_o = [ctx.c_zero_v16f32 for _ in range_constexpr(D_CHUNKS)]
 
         def _ring_wrap(x):
-            return (x >= NPF_I).select(x - NPF_I, x)
+            x = fx.Int32(x)
+            return fx.Index((x >= fx.Int32(NPF)).select(x - fx.Int32(NPF), x))
 
         init_args = [m_row, l_row] + v_o + [t0 % NPF_I] + pg_next
         loop_results = init_args
@@ -308,19 +321,21 @@ def build_flash_attn_dualwave_swp_fp8_module(
             _phase_bar()
             _pp_prio(1)
             v_v_b = kv_lds_to_regs.load_v(b_buf)
-            v_o = _pv_part(v_p_a, v_v_a, v_o)
+            v_o, l_row = _pv_part(v_p_a, v_v_a, v_o, l_row)
             _phase_bar()
             _pp_prio(0)
             v_p_b, l_row = _softmax_part(v_s_b, l_row, m_new)
             m_row = m_new
 
             _pp_prio(1)
-            v_o = _pv_part(v_p_b, v_v_b, v_o)
+            v_o, l_row = _pv_part(v_p_b, v_v_b, v_o, l_row)
             _phase_bar()
             loop_results = yield [m_row, l_row] + v_o + [nn_a_buf] + pg_next
         m_row = loop_results[0]
         l_row = loop_results[1]
         v_o = [loop_results[2 + i] for i in range_constexpr(D_CHUNKS)]
+        if const_expr(rowsum_mfma):
+            l_row = Vec(l_row)[0]
 
         inv_l_rcp = rocdl.rcp(T.f32, _raw(l_row))
         inv_l = fx.Float32(
