@@ -7,6 +7,7 @@ compressor insert. Callers import ops from here only (``amd_kernels/README.md``,
 from amd_kernels.routes import available
 
 from . import (  # noqa: F401
+    bf16_qkv_norm_rope_insert_common,
     compressor_insert_common,
     gemma_norm_rope_insert_common,
     kda_common,
@@ -18,6 +19,7 @@ from . import (  # noqa: F401
     sparse_mla_decode_common,
     swa_decode_common,
 )
+from .bf16_qkv_norm_rope_insert_common import *  # noqa: F403
 from .compressor_insert_common import *  # noqa: F403
 from .gemma_norm_rope_insert_common import *  # noqa: F403
 from .kda_common import *  # noqa: F403
@@ -31,6 +33,7 @@ from .swa_decode_common import *  # noqa: F403
 
 __all__ = sorted({
     "available",
+    *bf16_qkv_norm_rope_insert_common.__all__,
     *compressor_insert_common.__all__,
     *gemma_norm_rope_insert_common.__all__,
     *kda_common.__all__,
