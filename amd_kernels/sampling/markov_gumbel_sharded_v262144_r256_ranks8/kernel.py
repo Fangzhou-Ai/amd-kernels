@@ -12,8 +12,10 @@ maximum (first column on ties). A workgroup folds its columns per request and pu
 record per request with agent-scope stores (the XCDs' L2s are not coherent); workgroup 0 polls the 256 records of
 every request (the tag is the call's epoch), folds them to the shard's winner, trades it with the 7 peers (epoch-tagged
 words into the peer's block, polled in its own block: the ``ll`` hand-off of ``collectives/handshake_ranks8``) and
-writes the request's draft token, which the next step's launch reads as ``prev``. The 256 workgroups must be
-co-resident (workgroup 0 waits for the others).
+writes the request's draft token, which the next step's launch reads as ``prev``. ``compile_markov_chain`` (the
+served path) runs the k steps in one persistent launch: the ``w2`` fragments stay in registers, workgroup 0 publishes
+each step's tokens as agent-scope (token, tag) words and every workgroup polls them before its next step. The 256
+workgroups must be co-resident (workgroup 0 waits for the others).
 """
 
 import struct
