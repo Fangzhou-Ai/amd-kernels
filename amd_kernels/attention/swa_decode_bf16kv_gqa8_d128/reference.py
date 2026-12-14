@@ -16,7 +16,7 @@ order (deterministic; the split count follows the request count).
 
 ``decode_reference`` computes the same attention in fp64 (no bf16 rounding of P). Tolerances (``check_close``) per
 (request, KV head): cosine >= ``COS_MIN``, relative L2 <= ``REL_L2_MAX``, elementwise ``atol ATOL, rtol RTOL``.
-Measured on the tests' cases (MI355X): cosine >= 0.999998, relative L2 <= 2.2e-3 (the bf16 output alone is
+Measured on the tests' cases (MI355X): cosine >= 0.999998, relative L2 <= 2.0e-3 (the bf16 output alone is
 2^-9 = 2.0e-3 per value). Two runs give the same bits.
 """
 
