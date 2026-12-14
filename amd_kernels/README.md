@@ -184,6 +184,9 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   calls.
 - [`attention/verify_fp8kv_gqa8_d128`](attention/verify_fp8kv_gqa8_d128/README.md): speculative-verify attention
   of full-attention layers over an fp8 KV cache, 8 query heads per KV head (Ergo global layers, TP8).
+- [`attention/swa_draft_block_bf16kv_gqa8_d128_w32k`](attention/swa_draft_block_bf16kv_gqa8_d128_w32k/README.md): the
+  TP8 Ergo DSpark draft's sliding-window draft-block attention (bf16 KV, 8 q heads per KV head, 32K window, 6-8 rows per
+  request).
 - [`attention/swa_decode_fp8kv_gqa16_d128`](attention/swa_decode_fp8kv_gqa16_d128/README.md): the draft's
   sliding-window decode attention over an fp8 KV cache, 1 or 2 KV heads per GPU (TP4 / TP2).
 - [`attention/swa_decode_bf16kv_gqa8_d128`](attention/swa_decode_bf16kv_gqa8_d128/README.md): Ergo's sliding-window
@@ -401,6 +404,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   vocabulary (163840, 200064) -> package and the reason a call has no kernel.
 - [`sampling/top_p_mask_f32_v200064`](sampling/top_p_mask_f32_v200064/README.md): vLLM's top-p without top-k on fp32
   logits rows, bit for bit: the split chain (<= 64 rows) in one launch, the one-program-per-row kernel above.
+- [`sampling/markov_chain_gumbel_bf16_v262144_r256`](sampling/markov_chain_gumbel_bf16_v262144_r256/README.md): the
+  Ergo DSpark drafter's 6- or 8-step Markov chain over the 262144 vocabulary in one launch.
 - [`sampling/markov_chain_gumbel_bf16_v129280_r256_s5`](sampling/markov_chain_gumbel_bf16_v129280_r256_s5/README.md):
   5-step Markov draft chain for every request of the batch in one launch.
 - [`sampling/rejection_standard_v129280_s5`](sampling/rejection_standard_v129280_s5/README.md): standard rejection
