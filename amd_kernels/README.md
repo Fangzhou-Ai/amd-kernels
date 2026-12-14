@@ -141,6 +141,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   the MoE tail on eight ranks: latent all-reduce + RMSNorm + the hidden-shard up projection of the shared output.
 - [`moe/layer_tail_k2_h7168_ranks8`](moe/layer_tail_k2_h7168_ranks8/README.md): one decode layer's whole tail in one
   persistent kernel on eight ranks: o_proj, AttnRes, router, shared + routed MXFP4 experts, latent norm, up projection.
+- [`moe/expert_routing_common`](moe/expert_routing_common/README.md): the expert routing entry (`expert_routing`,
+  `prepare_expert_routing`): gate, top-k, a rank's expert sort and MXFP8 rows.
 - [`moe/router_topk_common`](moe/router_topk_common/README.md): the sqrt-softplus top-k router entry (`router_topk`,
   `prepare_router_topk`).
 - [`moe/mxfp4_experts_common`](moe/mxfp4_experts_common/README.md): MXFP8 x MXFP4 routed-expert entries
