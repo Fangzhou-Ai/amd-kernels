@@ -248,6 +248,7 @@ def compile_swa_decode_bf16kv(ql: int, splits: int, window: int, causal: bool, b
         i64_part_bytes: fx.Int64,
         i32_rows: fx.Int32,
         f32_c: fx.Float32,
+        i32_q_s: fx.Int32,  # q row stride (elements)
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         stamps = []
@@ -356,14 +357,14 @@ def compile_swa_decode_bf16kv(ql: int, splits: int, window: int, causal: bool, b
 
         # Q^T operands: tile j (global cgi * CG + j), lane (n, g): row 2 jg + n // 8, head n % 8, dims 32 ks + 8 g ..
         qr = buffer_ops.create_buffer_resource_from_addr(
-            arg_q, num_records_bytes=fx.Int64(i32_rows) * fx.Int64(i32_H) * (D * 2))
+            arg_q, num_records_bytes=fx.Int64(i32_rows) * fx.Int64(i32_q_s) * 2)
         t_lane = [(cgi * CG + j) * 2 + n // 8 for j in range_constexpr(CG)]
 
         def q_load(j, ks, ln):
             t = (cgi * CG + j) * 2 + (ln % 16) // 8
             t_ok = t < qlen
             row = q0 + t_ok.select(t, fx.Int32(0))
-            off = ((row * i32_H + kvh * HG + ln % 8) * D + 8 * (ln // 16)) // 2 + 16 * ks
+            off = (row * i32_q_s + (kvh * HG + ln % 8) * D + 8 * (ln // 16)) // 2 + 16 * ks
             qv = Vec(buffer_ops.buffer_load(qr, off, vec_width=4, dtype=fx.Int32))
             return t_ok.select(qv, Vec.filled(4, 0, fx.Int32))
 
@@ -597,11 +598,12 @@ def compile_swa_decode_bf16kv(ql: int, splits: int, window: int, causal: bool, b
         i32_page_b: fx.Int32,
         i32_head_b: fx.Int32,
         f32_c: fx.Float32,
+        i32_q_s: fx.Int32,
         i32_grid_x: fx.Int32,
         stream: fx.Stream,
     ):
         kernel(i32_reqs, i32_bt_s, i32_page_b, i32_head_b, i32_H, i32_hkv, arg_seq, arg_qsl, arg_bt, arg_q,
-               arg_cache, arg_out, arg_part, arg_cnt, i64_part_bytes, i32_rows, f32_c).launch(
+               arg_cache, arg_out, arg_part, arg_cnt, i64_part_bytes, i32_rows, f32_c, i32_q_s).launch(
             grid=(i32_grid_x, i32_hkv, 1), block=(64 * NW, 1, 1), stream=stream)
 
     launch.kernel_name = name

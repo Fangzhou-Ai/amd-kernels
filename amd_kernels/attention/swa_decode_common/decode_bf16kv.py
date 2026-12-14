@@ -56,8 +56,8 @@ def swa_decode_bf16kv_blocker(q, kv_cache, block_table, seq_lens, query_start_lo
     if reason is not None:
         return reason
     pkg = _ROUTES.package(key)
-    if q.dtype != torch.bfloat16 or not q.is_contiguous() or q.shape[2] != key[0]:
-        return f"{op}: q {tuple(q.shape)} {q.dtype} (contiguous bf16)"
+    if q.dtype != torch.bfloat16 or q.stride(2) != 1 or q.stride(1) != key[0] or q.shape[2] != key[0]:
+        return f"{op}: q {tuple(q.shape)} {q.dtype} stride {q.stride()} (bf16, heads packed, any row stride)"
     c = kv_cache
     if c.dtype != torch.bfloat16 or c.stride(3) != 1 or c.stride(2) != 2 * key[0] or c.shape[2] % 32:
         return (f"{op}: KV cache {tuple(c.shape)} {c.dtype} stride {c.stride()} (bf16 [pages, KV heads, page, "
