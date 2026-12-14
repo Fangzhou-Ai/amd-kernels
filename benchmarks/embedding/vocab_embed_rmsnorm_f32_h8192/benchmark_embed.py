@@ -15,6 +15,8 @@ import json
 import statistics
 
 import torch
+import torch._dynamo
+torch._dynamo.config.cache_size_limit = 128
 import torch.distributed as dist
 
 H, V, EPS = 8192, 262144, 1e-12
