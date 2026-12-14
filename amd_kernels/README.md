@@ -163,6 +163,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 - [`attention/nvfp4_sparse_layer_gqa16_d128_p128_top16`](attention/nvfp4_sparse_layer_gqa16_d128_p128_top16/README.md):
   one NVFP4 sparse attention layer at its served dtypes, TP4 and TP2: the indexer, the warm-up, the decode / prefill
   calls.
+- [`attention/swa_decode_bf16kv_gqa8_d128`](attention/swa_decode_bf16kv_gqa8_d128/README.md): the TP8 Ergo DSpark
+  draft's sliding-window attention (bf16 KV, 8 q heads per KV head, 32K window, 6-8 rows per request).
 - [`attention/swa_decode_fp8kv_gqa16_d128`](attention/swa_decode_fp8kv_gqa16_d128/README.md): the draft's
   sliding-window decode attention over an fp8 KV cache, 1 or 2 KV heads per GPU (TP4 / TP2).
 - [`attention/norm_rope_fp8_insert_d128_rot64`](attention/norm_rope_fp8_insert_d128_rot64/README.md): the draft's
