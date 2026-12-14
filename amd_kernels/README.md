@@ -193,6 +193,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   call has no kernel.
 - [`attention/norm_rope_insert_d64_rot64`](attention/norm_rope_insert_d64_rot64/README.md): the Kimi-K3.1 draft's
   RMS norm + NeoX RoPE + bf16 / fp8 KV insert of 64-dim heads: one layer's qkv rows, the context rows of all layers.
+- [`attention/norm_rope_insert_d128_rot128`](attention/norm_rope_insert_d128_rot128/README.md): the Ergo DSpark
+  draft's K norm + NeoX RoPE + bf16 K / V insert of the context rows of all 5 layers (prefill chunks, decode steps).
 - [`attention/mla_decode_common`](attention/mla_decode_common/README.md): DSA / MLA decode entries
   (`qkv_a_norm_kv_insert`, `indexer_prep`, `q_bproj_wuk_gather`, `fp8_sparse_mla_decode`, `lse_combine_vup`,
   `fp8_dense_mla_decode`): the shape -> package routing and the reason a call has no kernel.
