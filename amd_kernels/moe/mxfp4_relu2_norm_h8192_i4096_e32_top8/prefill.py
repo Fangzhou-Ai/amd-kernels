@@ -36,10 +36,6 @@ MAX_CHUNKS = MAX_TOKENS // CHUNK
 PPT = CHUNK * TOPK // THREADS  # routes per thread
 
 
-def n_chunks(n_tokens: int) -> int:
-    return (n_tokens + CHUNK - 1) // CHUNK
-
-
 @functools.cache
 @launcher
 def compile_route_count(*, ne=E, quant=True):
