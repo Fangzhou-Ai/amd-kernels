@@ -126,6 +126,12 @@ def test_uncovered_keys_decline_with_a_reason():
         gemm.bf16_gemm_weight_blocker(meta(100000, 6144)),
         gemm.bf16_gemm_f32_bf16_blocker(meta(4, 7168), meta(1056, 7168), None, meta(4, 32)),
         linear(16, 999, 5120),
+        attention.bf16_qkv_norm_rope_insert_blocker(meta(4, 8192), meta(1536, 8192), meta(4, 1536),
+                                                    meta(4, dtype=torch.int64), meta(4, dtype=torch.int64), None,
+                                                    meta(128, dtype=torch.float32), meta(128, dtype=torch.float32),
+                                                    1e-12, meta(8, 32, 1, 128), meta(8, 32, 1, 128),
+                                                    meta(1, dtype=torch.float32), meta(1, dtype=torch.float32),
+                                                    sliding=True),
     ]
     for i, reason in enumerate(cases):
         assert isinstance(reason, str) and reason, i
@@ -172,12 +178,14 @@ def test_entries_route_to_the_shape_package(stub):
     gemm.mxfp8_grouped_gemm_mxfp8(meta(16, 8 * 4096), 1, meta(8192, 4096), meta(8, 32, 128))
     gemm.bf16_gemm(meta(16, 5120), meta(129280, 5120))
     gemm.bf16_gemm_f32_bf16(meta(16, 5120), meta(1056, 5120), 1, meta(16, 32, dtype=torch.bfloat16))
+    attention.bf16_qkv_norm_rope_insert(meta(16, 8192), meta(1280, 8192), *range(11), sliding=True)
     called = [name for name, _, _ in stub.calls]
     assert called == [
         "sparse_mla_decode", "rope_fp8_kv_insert", "compressor_insert", "indexer_topk", "q_rope_mxfp4_quant",
         "router_topk", "router_topk", "rmsnorm_mxfp8", "rmsnorm_dual_mxfp8", "mhc_post_pre_rmsnorm",
         "mhc_post_collapse_rmsnorm", "mhc_gate_finish", "clamp_silu_mul_mxfp8", "markov_chain", "rejection_sample",
         "gated_post", "postmix_gemm", "postmix_gemm", "grouped_gemm_mxfp8", "bf16_gemm_n129280_k5120", "gemm",
+        "qkv_norm_rope_insert",
     ]  # fmt: skip
     # the routed add goes in the package's argument order (residual, routed, post_mix, comb_mix)
     assert stub.calls[17][1][4:8] == (3, 6, 4, 5)
