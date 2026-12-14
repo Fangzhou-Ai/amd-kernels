@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Attention op entries: norm / RoPE / KV insert, MLA and sparse MLA decode, KDA, SWA decode, NVFP4 sparse attention,
-compressor insert. Callers import ops from here only (``amd_kernels/README.md``, "Op entries"); each family's
+compressor insert, full-attention speculative verify. Callers import ops from here only (``amd_kernels/README.md``, "Op entries"); each family's
 ``__all__`` is re-exported."""
 
 from amd_kernels.routes import available
@@ -17,6 +17,7 @@ from . import (  # noqa: F401
     rope_fp8_kv_insert_common,
     sparse_mla_decode_common,
     swa_decode_common,
+    verify_decode_common,
 )
 from .compressor_insert_common import *  # noqa: F403
 from .gemma_norm_rope_insert_common import *  # noqa: F403
@@ -28,6 +29,7 @@ from .nvfp4_sparse_attention_common import *  # noqa: F403
 from .rope_fp8_kv_insert_common import *  # noqa: F403
 from .sparse_mla_decode_common import *  # noqa: F403
 from .swa_decode_common import *  # noqa: F403
+from .verify_decode_common import *  # noqa: F403
 
 __all__ = sorted({
     "available",
@@ -41,4 +43,5 @@ __all__ = sorted({
     *rope_fp8_kv_insert_common.__all__,
     *sparse_mla_decode_common.__all__,
     *swa_decode_common.__all__,
+    *verify_decode_common.__all__,
 })

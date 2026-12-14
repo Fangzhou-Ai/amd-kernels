@@ -30,6 +30,8 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from . import CH, MAX_QL, MAX_REQS
+
 D = 128
 HG = 8  # query heads per KV head
 NC = 16  # MFMA columns per tile: 2 positions x 8 heads
@@ -37,10 +39,7 @@ TOK_B = 2 * D
 NDT = D // 16
 NKS = D // 32
 RAW = 32
-CH = 32
 NW = 4
-MAX_REQS = 64
-MAX_QL = 10
 LOG2E = 1.4426950409
 PRELOAD_HINTS = {
     "llvm_options": {
