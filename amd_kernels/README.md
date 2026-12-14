@@ -133,6 +133,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   the reason a call has no kernel.
 - [`moe/mxfp4_h3584_i3072_e896_top16`](moe/mxfp4_h3584_i3072_e896_top16/README.md): routed MXFP4 experts (A4W4, SiTUv2)
   of one TP8 rank: activation quant, GEMM1 + GEMM2 in one launch, deterministic top-16 sum.
+- [`moe/router_sigmoid_bias_top8_e256_h8192`](moe/router_sigmoid_bias_top8_e256_h8192/README.md): the Ergo MoE
+  routing of one EP rank: gate GEMM, sigmoid + bias top-8, the local experts' sort and the MXFP8 rows they take.
 - [`moe/router_sigmoid_bias_top16_e896_h7168`](moe/router_sigmoid_bias_top16_e896_h7168/README.md): the MoE router,
   bf16 gate GEMM + sigmoid + correction bias + top-16 + renormalisation, two launches.
 - [`moe/allreduce_latent_rmsnorm_up_proj_h3584_n896_ranks8`](moe/allreduce_latent_rmsnorm_up_proj_h3584_n896_ranks8/README.md):
