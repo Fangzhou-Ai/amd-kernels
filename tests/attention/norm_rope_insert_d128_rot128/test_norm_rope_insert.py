@@ -14,7 +14,9 @@ import importlib.util
 import pytest
 import torch
 
-from amd_kernels.attention.norm_rope_insert_d128_rot128 import kv_norm_rope_insert_multilayer as ml_host
+from amd_kernels.attention.norm_rope_insert_d128_rot128 import (
+    kv_norm_rope_insert_multilayer as ml_host,
+)
 from amd_kernels.attention.norm_rope_insert_d128_rot128.kv_norm_rope_insert_multilayer import (
     kv_norm_rope_insert_multilayer,
     supports_multilayer,
@@ -132,7 +134,9 @@ def test_matches_vllm_context_store(n):
     if importlib.util.find_spec("vllm") is None:
         pytest.skip("needs vLLM")
     from vllm import _custom_ops as ops
-    from vllm.v1.attention.ops.triton_reshape_and_cache_flash import triton_reshape_and_cache_flash
+    from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+        triton_reshape_and_cache_flash,
+    )
 
     gen = torch.Generator().manual_seed(11)
     kv, pos, weights, cs, caches0, slots = make_multilayer(n, 16, 1, False, gen)
