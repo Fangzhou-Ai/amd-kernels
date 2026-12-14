@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+
+# Portions adapted from ROCm/aiter (https://github.com/ROCm/aiter),
+# aiter/ops/flydsl/kernels/fmha_gfx950/op_gemm.py at amd-aiter 0.1.30.post2:
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 FlyDSL Project Contributors
 # Modifications Copyright (C) 2026 Advanced Micro Devices, Inc.
