@@ -21,11 +21,12 @@ unnormalized slots.
 
 - `ExpertWeights.from_row_major` / `ExpertWeights.from_shuffled`: the checkpoint tensors in the kernel layouts once,
   or views of tensors already in them.
-- `mxfp4_experts`: the experts of `n <= 32768` tokens (fused launch for `n <= 1024`, separate prefill launches chunked
-  under the 2 GiB slot buffer limit above); a `warm_up` entry per mode (bf16 or MXFP8, slots or combined, local expert
-  count).
+- `mxfp4_experts`: the experts of `n <= 32768` tokens (fused launch up to `host.PREFILL_ABOVE` tokens, prefill
+  launches above); a `warm_up` entry per mode (bf16 or MXFP8, slots or combined, local expert count).
 - `kernel.compile_experts` / `host.DISPATCH`: GEMM1, GEMM2 and the normalizing combine in one launch after the sort
   launch; the token count -> tile table. One call at a time per device (`host.ready_counters`).
+- `prefill` / `host.PREFILL_CONFIG`: routing sort over many workgroups with the bf16 -> MXFP8 quant, GEMM1 + GEMM2
+  into sorted rows with per-tile square sums in one launch, a combine that reads each routed row once.
 
 ## Performance
 
@@ -40,8 +41,18 @@ over the 256 experts; previous: the fused launch with its dead tiles between the
 | skewed | 42.6 | 62.3 | 79.6 | 115.0 | 128.0 | 162.8 | 176.4 | 210.1 | 220.8 |
 | skewed, previous | 46.3 | 64.9 | 84.4 | 121.4 | 133.4 | 167.5 | 180.9 | 212.5 | 217.7 |
 
-Limit: the HBM weight stream (35.6 MB per expert); T 72 uniform reads 29.4 experts (1.05 GB) at 5.95 TB/s, 86% of
-the 6.9 TB/s pure-read ceiling of this GPU; the rest is the GEMM1 -> GEMM2 hand-off and the combine tail.
+Prefill launches (single call, graph replay, median us per call):
+
+| T tokens (prefill launches) | 576 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 |
+|---|---|---|---|---|---|---|---|
+| uniform | 229.9 | 233.1 | 284.0 | 377.3 | 635.7 | 1164.2 | 2256.9 |
+| skewed | 238.4 | 228.8 | 273.5 | 373.2 | 654.5 | 755.6 | 1998.1 |
+
+Limits: up to T 448 the HBM weight stream (35.6 MB per expert); T 72 uniform reads 29.4 experts (1.05 GB) at
+5.95 TB/s, 86% of the 6.9 TB/s pure-read ceiling of this GPU; the rest is the GEMM1 -> GEMM2 hand-off and the combine
+tail. At T 2048 the prefill launches stream the 1.14 GB of weights at 4.6 TB/s; from T 8192 the GEMMs run at 2.3-2.4
+PFLOP/s, MFMA busy 57% at 2.0 GHz, held by the vector memory path (weights straight to VGPRs plus the activation DMA,
+one 8-wave workgroup per CU).
 
 ## Tests
 
@@ -49,4 +60,6 @@ the 6.9 TB/s pure-read ceiling of this GPU; the rest is the GEMM1 -> GEMM2 hand-
 python3 -m pytest tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8 -q
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_experts.py
 python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_dispatch.py
+python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py
+python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_prefill.py
 ```
