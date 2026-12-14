@@ -7,6 +7,7 @@ compressor insert, full-attention speculative verify. Callers import ops from he
 from amd_kernels.routes import available
 
 from . import (  # noqa: F401
+    bf16_qkv_norm_rope_insert_common,
     compressor_insert_common,
     gemma_norm_rope_insert_common,
     kda_common,
@@ -19,6 +20,7 @@ from . import (  # noqa: F401
     swa_decode_common,
     verify_decode_common,
 )
+from .bf16_qkv_norm_rope_insert_common import *  # noqa: F403
 from .compressor_insert_common import *  # noqa: F403
 from .gemma_norm_rope_insert_common import *  # noqa: F403
 from .kda_common import *  # noqa: F403
@@ -33,6 +35,7 @@ from .verify_decode_common import *  # noqa: F403
 
 __all__ = sorted({
     "available",
+    *bf16_qkv_norm_rope_insert_common.__all__,
     *compressor_insert_common.__all__,
     *gemma_norm_rope_insert_common.__all__,
     *kda_common.__all__,
