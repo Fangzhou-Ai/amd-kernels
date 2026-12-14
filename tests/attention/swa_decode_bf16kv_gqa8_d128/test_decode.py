@@ -58,8 +58,8 @@ def check(out, batch, causal, name, window=W):
                 check_close(out[sl], ref[sl], f"{name} request {r} KV head {h}")
 
 
-CASES = [  # (rows per request, requests): every launch plan (<= 16, <= 24, > 24 requests)
-    (7, 1), (7, 3), (7, 16), (7, 17), (7, 32), (9, 1), (9, 8), (9, 24), (9, 25), (9, 32), (8, 12), (1, 5), (4, 9),
+CASES = [  # (rows per request, requests): every launch plan (<= 12, <= 20, > 20 requests)
+    (7, 1), (7, 3), (7, 12), (7, 13), (7, 32), (9, 1), (9, 8), (9, 20), (9, 21), (9, 32), (8, 16), (1, 5), (4, 9),
 ]
 
 

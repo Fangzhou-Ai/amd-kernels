@@ -40,12 +40,12 @@ def _buffers(device):
 
 def plan(num_reqs: int) -> tuple[int, int, int]:
     """(splits, column tiles per workgroup, waves) of a launch: graph-timed on MI355X, 7 and 9 rows, window 512,
-    1..32 requests (kernels/attn-swa/logs/bench_verify_sweep.log)."""
-    if num_reqs <= 16:
-        return 3, 1, 4
-    if num_reqs <= 24:
-        return 2, 1, 4
-    return 2, 2, 4
+    1..32 requests (kernels/attn-swa/logs/bench_verify_sweep{,2,3,4}.log)."""
+    if num_reqs <= 12:
+        return 3, 1, 3
+    if num_reqs <= 20:
+        return 2, 1, 3
+    return 2, 2, 3
 
 
 def _swa_decode_bf16kv(q, kv_cache, block_table, seq_lens, query_start_loc, max_query_len, sm_scale, window, causal,
@@ -91,7 +91,7 @@ def _mode(q, kv_cache, block_table, seq_lens, query_start_loc, max_query_len, sm
 
 def _sizes(mode):
     """One request count per launch plan."""
-    return (1, 17, 25)
+    return (1, 13, 21)
 
 
 def _inputs(mode, n, q, kv_cache, block_table, seq_lens, query_start_loc, max_query_len, sm_scale, window, causal,
