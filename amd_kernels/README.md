@@ -88,6 +88,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   columns plus 32 bf16 weight columns, one launch.
 - [`gemm/bf16_n129280_k5120`](gemm/bf16_n129280_k5120/README.md): the full-vocabulary lm_head, N 129280 x K 5120,
   bf16.
+- [`gemm/bf16_n32768_k8192`](gemm/bf16_n32768_k8192/README.md): the TP8 lm_head vocabulary shard, N 32768 x K 8192,
+  bf16.
 - [`gemm/bf16_skinny_common`](gemm/bf16_skinny_common/README.md): the dense bf16 linears of a 1-192 row decode step
   (attention in/out projections, shared experts, latent down, lm_head, drafter context projection) on a load-time
   packed weight, one tuned tile table.
@@ -376,6 +378,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   5-step Markov draft chain for every request of the batch in one launch.
 - [`sampling/rejection_standard_v129280_s5`](sampling/rejection_standard_v129280_s5/README.md): standard rejection
   sampling of 5 draft tokens, two launches.
+- [`sampling/rejection_synthetic_sharded_v262144_ranks8`](sampling/rejection_synthetic_sharded_v262144_ranks8/README.md):
+  synthetic rejection sampling over 8 vocabulary shards (no logits all-gather), two launches, two scalar hand-offs.
 - [`sampling/top_p_mask_f32_v163840`](sampling/top_p_mask_f32_v163840/README.md): top-p mask of <= 64 fp32 logits rows,
   vocabulary 163840: vLLM's split top-p chain in one launch.
 - [`sampling/markov_chain_common`](sampling/markov_chain_common/README.md): the one-launch Markov draft chain entry.
