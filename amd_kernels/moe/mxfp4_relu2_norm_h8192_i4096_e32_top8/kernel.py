@@ -224,15 +224,18 @@ def _signal(addr):
 
 
 @functools.cache
-def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, ks=1):
+def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, ks=1, afull=False):
     """The GEMM1 tile body ``tile(base, rb, A, AS, W, WS, Q, S, IDS, EIDS, NV, m, rows, nmb, ready)`` of workgroup
     ``rb`` (``base`` its LDS), and its columns per workgroup and LDS bytes. ``nbuf`` > 0: the activation rows of the
     block stream through an ``nbuf``-stage LDS ring by async DMA (gathered by token, written in MFMA fragment order)
     and every wave reads them from there (``kw`` 1). ``signal``: write-through stores, counted at ``ready``. ``nwv``
     waves per workgroup (8: two waves per SIMD, ``bm`` >= 64). ``hot``: an expert with several blocks loads its weights
     cached, so that the blocks running at the same time share them in L2. ``ks``: 128-K steps per ring stage (one
-    barrier per stage)."""
+    barrier per stage). ``afull``: a DMA slot holds 8 whole 128-byte row segments (one cache line each) with the
+    16-byte chunks of row ``r`` (in its 16-row tile) rotated by ``chunk ^ (r >> 1)``, so the fragment reads stay free of
+    bank conflicts; otherwise a slot holds 16 rows x 64 bytes (two slots per line)."""
     assert ks == 1 or nbuf > 0 and bm >= 32
+    assert not afull or nbuf > 0 and bm >= 32
     assert kw in (1, 2, 4) and bm in (16, 32, 64, 128) and ni in (2, 4, 8) and (nbuf == 0 or kw == 1 and bm >= 32)
     assert nwv == 4 or bm >= 64 and nbuf > 0 and kw == 1
     nw = nwv // kw
@@ -281,8 +284,13 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
                     dma_src = []
                     for j in range_constexpr(2 * mr // nwv):
                         d = wave + nwv * j
-                        t_d = fx.Int32(IDS[mb * bm + (d // 2) * 16 + l16]) & 0xFFFFFF
-                        dma_src.append(t_d * H + (d % 2) * 64 + q16 * 16)
+                        if const_expr(afull):
+                            r16 = (d % 2) * 8 + lane // 8
+                            t_d = fx.Int32(IDS[mb * bm + (d // 2) * 16 + r16]) & 0xFFFFFF
+                            dma_src.append(t_d * H + ((lane % 8) ^ (r16 >> 1)) * 16)
+                        else:
+                            t_d = fx.Int32(IDS[mb * bm + (d // 2) * 16 + l16]) & 0xFFFFFF
+                            dma_src.append(t_d * H + (d % 2) * 64 + q16 * 16)
 
                     # scale tile DMA: lane chunk n = (nwv q + wave) * 64 + lane of 16 B is chunk n // bm (4 K steps) of
                     # row n % bm, so that 16 rows' words of one K step sit in 16 different bank quads (chunks past the
@@ -356,9 +364,16 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False, k
                 acc = [[None] * ni for _ in range(mr)]
                 if const_expr(apipe):
 
+                    if const_expr(afull):
+                        lane_row = (l16 // 8) * 1024 + (l16 % 8) * 128
+                        lo_off = lane_row + ((q16 ^ (l16 >> 1)) * 16)
+                        hi_off = lane_row + (((q16 + 4) ^ (l16 >> 1)) * 16)
+                    else:
+                        lo_off, hi_off = lane * 16, 1024 + lane * 16
+
                     def lds_frag(k, mi):
                         st = base + ((k // ks) % nbuf) * pitch + (k % ks) * (bm * 128)
-                        return _lds_load8(st, (mi * 2) * 1024 + lane * 16, (mi * 2 + 1) * 1024 + lane * 16)
+                        return _lds_load8(st, (mi * 2) * 1024 + lo_off, (mi * 2) * 1024 + hi_off)
 
                     for t in range_constexpr(nbuf - 1):
                         issue(t)
@@ -791,12 +806,12 @@ def _combine_tile(*, signal=False, threads=THREADS, step=1, per_wg=1, ne=E):
 
 @functools.cache
 @launcher
-def compile_gemm1(*, kw=4, pf=3, bm=16, ni=2, nbuf=0, nwv=4, ne=E, hot=False, ks=1, wpe=0):
-    tile, tn, lds = _gemm1_tile(kw=kw, pf=pf, bm=bm, ni=ni, nbuf=nbuf, nwv=nwv, ne=ne, hot=hot, ks=ks)
+def compile_gemm1(*, kw=4, pf=3, bm=16, ni=2, nbuf=0, nwv=4, ne=E, hot=False, ks=1, wpe=0, afull=False):
+    tile, tn, lds = _gemm1_tile(kw=kw, pf=pf, bm=bm, ni=ni, nbuf=nbuf, nwv=nwv, ne=ne, hot=hot, ks=ks, afull=afull)
     threads = 64 * nwv
     name = (f"moe_gemm1_a8w4_relu2_mxfp8_h8192_i4096_bm{bm}_tn{tn}_kw{kw}_pf{pf}"
             + (f"_ring{nbuf}" if nbuf else "") + (f"_ks{ks}" if ks != 1 else "") + (f"_w{nwv}" if nwv != 4 else "")
-            + ("_hot" if hot else "") + (f"_wpe{wpe}" if wpe else ""))
+            + ("_hot" if hot else "") + (f"_wpe{wpe}" if wpe else "") + ("_afull" if afull else ""))
 
     @fx.struct
     class Shared:
@@ -964,23 +979,6 @@ def _quant_tile(row, X, XQ, XS, m):
         buffer_ops.buffer_store(Vec.from_elements([lo, hi], fx.Int32), qr, (row * H + c * 8) // 4, mask=ok)
         buffer_ops.buffer_store(e.to(fx.Int8), sr, row * (H // 32) + c // 4, offset_is_bytes=True,
                                 mask=ok & (tx % 4 == 0))
-
-
-@functools.cache
-@launcher
-def compile_quant():
-    """One workgroup per bf16 row of ``X``: e4m3 codes ``XQ`` and row-major e8m0 ``XS`` (``_quant_tile``), for calls
-    above the sort launch's token tiers."""
-
-    @flyc.kernel(name="mxfp8_quant_rows_h8192", known_block_size=[THREADS, 1, 1])
-    def kernel(X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32):
-        _quant_tile(fx.Int32(fx.block_idx.x), X, XQ, XS, n_tok)
-
-    @flyc.jit
-    def launch_quant(X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, stream: fx.Stream):
-        kernel(X, XQ, XS, n_tok).launch(grid=(n_tok, 1, 1), block=(THREADS, 1, 1), stream=stream)
-    launch_quant.kernel_name = "mxfp8_quant_rows_h8192"
-    return launch_quant
 
 
 @functools.cache

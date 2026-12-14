@@ -27,7 +27,7 @@ from flydsl.expr.typing import Vector as Vec
 from amd_kernels.common import buffer_ops
 from amd_kernels.warm_up import launcher
 
-from .kernel import (E, H, NE_MAX, THREADS, TOPK, _gemm2_tile, _lds_atomic_add_i32, _lds_ptr, _quant_tile, _raw,
+from .kernel import (E, H, I, NE_MAX, THREADS, TOPK, _gemm1_tile, _gemm2_tile, _lds_atomic_add_i32, _lds_ptr, _quant_tile, _raw,
                      _tensor_addr, _wave_incl_scan)
 
 CHUNK = 128  # tokens per routing workgroup
@@ -226,6 +226,53 @@ def compile_gemm2_sorted(*, tn=256, bm=64, pf=3, nbuf=3, hot=True, nwv=8, ne=E, 
                nmb: fx.Int32, stream: fx.Stream):
         kernel(A, AS, W, WS, OUT, SSQ, IDS, WT, EIDS, NV, m, rows, nmb).launch(
             grid=(nmb * (H // tn), 1, 1), block=(threads, 1, 1), stream=stream)
+    launch.kernel_name = name
+    if wpe:
+        launch.compile_hints = {"waves_per_eu": wpe}
+    return launch
+
+
+@functools.cache
+@launcher
+def compile_gemms_sorted(*, bm=64, pf1=3, ni=4, nb1=3, tn2=512, pf2=3, nb2=3, nwv=8, ne=E, afull=True, ks=1, wpe=0):
+    """GEMM1 and GEMM2 into the sorted rows in one launch: workgroups [0, N1) are GEMM1 tiles, the rest GEMM2 tiles,
+    which wait at their block's ready counter (``kernel.compile_experts``'s protocol) so that they fill the CUs GEMM1's
+    last tiles leave."""
+    threads = 64 * nwv
+    g1, tn1, lds1 = _gemm1_tile(kw=1, pf=pf1, bm=bm, ni=ni, nbuf=nb1, signal=True, nwv=nwv, ne=ne, hot=True, ks=ks,
+                                afull=afull)
+    g2, lds2 = _gemm2_tile(tn=tn2, bm=bm, pf=pf2, nbuf=nb2, signal=I // tn1, combine=False, hot=True, nwv=nwv, ne=ne,
+                           sorted_out=True)
+    lds = max(lds1, lds2)
+    c1, c2 = I // tn1, H // tn2
+    name = (f"moe_gemms_a8w4_relu2_sorted_ssq_h8192_i4096_bm{bm}_g1_tn{tn1}_pf{pf1}_r{nb1}"
+            + (f"_ks{ks}" if ks != 1 else "") + ("_afull" if afull else "") + f"_g2_tn{tn2}_pf{pf2}_r{nb2}"
+            + (f"_w{nwv}" if nwv != 4 else "") + (f"_wpe{wpe}" if wpe else ""))
+
+    @fx.struct
+    class Shared:
+        raw: fx.Array[fx.Uint8, lds, 16]
+
+    @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
+    def kernel(A: fx.Tensor, AS: fx.Tensor, W1: fx.Tensor, WS1: fx.Tensor, Q: fx.Tensor, S: fx.Tensor, W2: fx.Tensor,
+               WS2: fx.Tensor, Y: fx.Tensor, SSQ: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor,
+               NV: fx.Tensor, READY: fx.Tensor, m: fx.Int32, rows: fx.Int32, nmb: fx.Int32):
+        smem = fx.SharedAllocator().allocate(Shared).peek()
+        base = fx.Int32(fx.ptrtoint(smem.raw.ptr))
+        bid = fx.Int32(fx.block_idx.x)
+        ready = _tensor_addr(READY)
+        n1 = nmb * c1
+        if bid < n1:
+            g1(base, bid, A, AS, W1, WS1, Q, S, IDS, EIDS, NV, m, rows, nmb, ready)
+        else:
+            g2(base, bid - n1, Q, S, W2, WS2, Y, IDS, WT, EIDS, NV, m, rows, nmb, ready, _tensor_addr(SSQ))
+
+    @flyc.jit
+    def launch(A: fx.Tensor, AS: fx.Tensor, W1: fx.Tensor, WS1: fx.Tensor, Q: fx.Tensor, S: fx.Tensor, W2: fx.Tensor,
+               WS2: fx.Tensor, Y: fx.Tensor, SSQ: fx.Tensor, IDS: fx.Tensor, WT: fx.Tensor, EIDS: fx.Tensor,
+               NV: fx.Tensor, READY: fx.Tensor, m: fx.Int32, rows: fx.Int32, nmb: fx.Int32, stream: fx.Stream):
+        kernel(A, AS, W1, WS1, Q, S, W2, WS2, Y, SSQ, IDS, WT, EIDS, NV, READY, m, rows, nmb).launch(
+            grid=(nmb * (c1 + c2), 1, 1), block=(threads, 1, 1), stream=stream)
     launch.kernel_name = name
     if wpe:
         launch.compile_hints = {"waves_per_eu": wpe}
