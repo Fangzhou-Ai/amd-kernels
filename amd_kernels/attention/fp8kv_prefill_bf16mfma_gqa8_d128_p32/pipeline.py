@@ -39,15 +39,6 @@ IMG_TILE_BYTES = 16384
 DUALWAVE_SWP_BLOCK_M = 256
 
 
-def _waitcnt_vm_n(n):
-    """Emit s_waitcnt vmcnt(n) only."""
-    rocdl.s_waitcnt(vmcnt=n)
-
-
-def _s_setprio(val):
-    rocdl.s_setprio(val)
-
-
 def _read_exec_i64():
     """Read the current wave exec mask, matching Clang's builtin lowering."""
     true_i1 = fx.Boolean(True).ir_value()
@@ -68,18 +59,6 @@ def _ds_read_tr8_b64_imm(result_type, addr_i32, imm_offset=0):
         Vec(raw)
         .bitcast(fx.Numeric.from_ir_type(ir.VectorType(result_type).element_type))
         .ir_value()
-    )
-
-
-def _lds_llvm_ptr(addr):
-    return fx.to_llvm_ptr(
-        fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(fx.Int32(addr)))
-    )
-
-
-def _global_llvm_ptr(addr):
-    return fx.to_llvm_ptr(
-        fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Global), fx.Int64(addr))
     )
 
 
@@ -107,18 +86,6 @@ def _reduction_pair(v_f32):
     lhs_i32 = llvm.extractvalue(T.i32, swapped, [0])
     rhs_i32 = llvm.extractvalue(T.i32, swapped, [1])
     return _bitcast_f32(lhs_i32), _bitcast_f32(rhs_i32)
-
-
-def _anchor_scalar_f32(x):
-    """Pin a scalar f32 at the current source position (no-op asm)."""
-    x_ir = as_mlir_value(x)
-    return llvm.inline_asm(
-        x_ir.type,
-        [x_ir],
-        "",
-        "=v,0",
-        has_side_effects=True,
-    )
 
 
 def _anchor_v_o(traits, v_o):
@@ -179,55 +146,6 @@ def _score_pair_max(v_s, neg_inf, fm_fast):
     return _lane_pair_reduce(
         _reduce_score_pair(v_s, neg_inf, reducer, fm_fast), reducer, fm_fast
     )
-
-
-def _score_pair_sum(v_s, zero_f, fm_fast):
-    s_lo, s_hi = _score_lists_to_vecs(v_s)
-    tile = Vec(s_lo) + Vec(s_hi)
-    reducer = lambda a, b, _fm: a + b
-    return _lane_pair_reduce(
-        tile.reduce("add", init_val=zero_f, fastmath=fm_fast), reducer, fm_fast
-    )
-
-
-def _scale_sub_score_pair(v_s, row_max_raw, scale, zero_f, fm_fast, bias=None):
-    """Fused softmax-scale + row-max subtraction (optimization 1-A).
-
-    Returns ``scale * (v_s - row_max_raw) + bias`` per element via a single FMA
-    (``fma(s, scale, bias - scale*row_max_raw)``), so the fp8 QK MMA can emit raw
-    (un-scaled) logits and reduce_max can run in the raw domain (scale > 0 is
-    order-preserving). Replaces the separate post-QK scale multiply + subtract.
-    ``-inf`` masked lanes stay ``-inf`` (scale > 0), matching the un-fused path.
-
-    ``bias`` lands in the FMA's addend, so a caller needing ``exp2`` to produce
-    ``2**bias * P`` pays nothing -- see ``DualwaveFp8SoftmaxHelper.sub_m``.
-    """
-    s_lo, s_hi = v_s
-    neg_scaled_max = zero_f - scale * row_max_raw
-    if bias is not None:
-        # exp2 lands on 2**bias * P instead of P, at no extra instruction: the
-        # FMA's addend absorbs it.
-        neg_scaled_max = neg_scaled_max + bias
-    scale_v = fx.full(16, fx.Float32(scale), fx.Float32)
-    nsm_v = fx.full(16, fx.Float32(neg_scaled_max), fx.Float32)
-    lo = fx.fma(Vec(s_lo), scale_v, nsm_v, fastmath=fm_fast)
-    hi = fx.fma(Vec(s_hi), scale_v, nsm_v, fastmath=fm_fast)
-    return as_mlir_value(lo), as_mlir_value(hi)
-
-
-def _exp2_score_slice(v_s, start):
-    if const_expr(start == 0):
-        s_lo = [Vec(v_s[0])[r] for r in range_constexpr(16)]
-        lo_partial = []
-        for r in range_constexpr(16):
-            lo_partial.append(fx.Float32(s_lo[r]).exp2(fastmath="afn"))
-        return Vec.from_elements(lo_partial, fx.Float32).ir_value(), v_s[1]
-
-    lo_partial = [Vec(v_s[0])[r] for r in range_constexpr(16)]
-    hi_full = []
-    for r in range_constexpr(16):
-        hi_full.append(fx.Float32(Vec(v_s[1])[r]).exp2(fastmath="afn"))
-    return lo_partial, hi_full
 
 
 def _scale_o_accs(v_o, scale_scalar, traits):
@@ -329,16 +247,6 @@ def _buffer_load_128(elem_index, _load_atom_128, q_div, q_load_i32x4_type):
     )
 
 
-def _buffer_load_lds_128(
-    src_div, lds_byte_addr, src_elem, soffset_elems, _dma_atom, _lds_ptr_ty
-):
-    """128-bit global->LDS DMA; `src_elem` is voffset, `soffset_elems` is scaled by the atom."""
-    lds_ptr = fx.inttoptr(_lds_ptr_ty, fx.Int32(lds_byte_addr))
-    dst = fx.make_view(lds_ptr, fx.make_layout(1, 1))
-    src = fx.slice(src_div, (None, fx.Int32(src_elem)))
-    fx.copy(_dma_atom, src, dst, soffset=fx.Int32(soffset_elems))
-
-
 def _buffer_store_128(
     pack_i32_vec, elem_index, _o_store_reg_128, _store_atom_128, o_div
 ):
@@ -347,14 +255,6 @@ def _buffer_store_128(
     fx.copy(
         _store_atom_128, _o_store_reg_128, fx.slice(o_div, (None, fx.Int32(elem_index)))
     )
-
-
-@flyc.jit
-def _stagger_extra_barrier_if_one(stagger_i32):
-    """Emit `sched_barrier(0); s_barrier;` only when stagger == 1."""
-    if fx.Int32(stagger_i32) != 0:
-        rocdl.sched_barrier(0)
-        rocdl.s_barrier()
 
 
 @dataclass(frozen=True)
@@ -580,20 +480,6 @@ def _make_dualwave_swp_fp8_traits(
         BATCH_INTERLEAVE_GROUP=int(batch_interleave_group),
         RETURN_LSE=bool(return_lse),
     )
-
-
-def dualwave_fp8_dma_per_iter(traits):
-    rows_per_wave = -(-traits.BLOCK_N // traits.NUM_WAVES)
-    k_instr = sum(
-        -(-(rows_per_wave * (chunk // traits.VEC_KV)) // traits.WARP_SIZE)
-        for chunk in traits.K_BAND_CHUNK
-    )
-    num_dma_v = (traits.BLOCK_N * (traits.HEAD_DIM_V // 16) * 16) // (
-        traits.WARP_SIZE * traits.VEC_KV * traits.ELEM_BYTES
-    )
-    v_instr_min = num_dma_v // traits.NUM_WAVES
-    # V: the paged DMAs of two tiles; K: one 16-byte register load per thread per tile
-    return 2 + 2 * v_instr_min
 
 
 def _init_dualwave_thread_mapping(ctx):
@@ -830,10 +716,15 @@ class DualwaveFp8KernelContext:
         self.bt_row_i32 = fx.Int32(self.batch_idx) * fx.Int32(self.bt_stride)
 
     def load_pages4(self, first_page):
-        """Four page ids ``first_page .. first_page + 3`` of this sequence: a constant-space s_load (an
-        s_buffer_load would make LLVM wait for the in-flight DMAs). Issue it where no LDS wait follows soon: an
-        outstanding scalar load makes ``lgkmcnt(0)`` wait for it too."""
-        byte_off = (self.bt_row_i32 + fx.Int32(first_page)) * 4
+        """Page ids ``first_page .. first_page + 3`` (a multiple of 4) of this sequence: one constant-space s_load (an
+        s_buffer_load would make LLVM wait for the in-flight DMAs). A quad past the sequence's last page reads the
+        last page's quad instead (the rows past the end read zeros anyway), so the look-ahead stays within the
+        sequence's pages rounded up to 4 and never runs off the block table."""
+        last = (self.seqlen_kv_i32 - 1) // self.traits.PAGE_SIZE
+        last = (last > fx.Int32(0)).select(last, fx.Int32(0)) & fx.Int32(-4)
+        idx = fx.Int32(first_page)
+        idx = (idx < last).select(idx, last)
+        byte_off = (self.bt_row_i32 + idx) * 4
         addr = self.bt_base_i64 + fx.Int64(byte_off)
         p = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<4>"), as_mlir_value(addr)).result
         v = llvm.LoadOp(T.vec(4, T.i32), p, alignment=16, invariant=True).result
@@ -969,25 +860,9 @@ class DualwaveFp8KernelContext:
     def init_q_row(self):
         _init_dualwave_q_row(self)
 
-    def k_buf_base(self, buf_id):
-        traits = self.traits
-        if const_expr(isinstance(buf_id, int)):
-            return traits.DUALWAVE_SWP_K_BUF_BASE[buf_id]
-        return buf_id * traits.DUALWAVE_SWP_KV_PER_BUFFER
-
     def buffer_load_128(self, elem_index):
         return _buffer_load_128(
             elem_index, self.load_atom_128, self.q_div, self.v4i32_type
-        )
-
-    def buffer_load_lds_128(self, src_div, lds_byte_addr, src_elem, soffset_elems):
-        _buffer_load_lds_128(
-            src_div,
-            lds_byte_addr,
-            src_elem,
-            soffset_elems,
-            _dma_atom=self.dma_atom,
-            _lds_ptr_ty=self.lds_ptr_ty,
         )
 
     def buffer_store_128(self, pack_i32_vec, elem_index):
@@ -1014,14 +889,3 @@ class DualwaveFp8KernelContext:
             + col
         )
 
-    def read_i32x8_lds(self, base_ptr, byte_row):
-        vec_ty = Vec.make_type(4, fx.Int32)
-        ptr_ty = fx.PointerType.get(
-            fx.Int8.ir_type, fx.AddressSpace.Shared, alignment=16
-        )
-        base_ptr = fx.recast_iter(ptr_ty, base_ptr)
-        halves = []
-        for h in range_constexpr(2):
-            p = fx.add_offset(base_ptr, fx.Int32(byte_row + h * 16))
-            halves.append(fx.ptr_load(p, result_type=vec_ty))
-        return halves[0].shuffle(halves[1], [0, 1, 2, 3, 4, 5, 6, 7]).ir_value()
