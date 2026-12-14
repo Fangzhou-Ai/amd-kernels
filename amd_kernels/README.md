@@ -133,12 +133,16 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   the reason a call has no kernel.
 - [`moe/mxfp4_h3584_i3072_e896_top16`](moe/mxfp4_h3584_i3072_e896_top16/README.md): routed MXFP4 experts (A4W4, SiTUv2)
   of one TP8 rank: activation quant, GEMM1 + GEMM2 in one launch, deterministic top-16 sum.
+- [`moe/router_sigmoid_bias_top8_e256_h8192`](moe/router_sigmoid_bias_top8_e256_h8192/README.md): the Ergo MoE
+  routing of one EP rank: gate GEMM, sigmoid + bias top-8, the local experts' sort and the MXFP8 rows they take.
 - [`moe/router_sigmoid_bias_top16_e896_h7168`](moe/router_sigmoid_bias_top16_e896_h7168/README.md): the MoE router,
   bf16 gate GEMM + sigmoid + correction bias + top-16 + renormalisation, two launches.
 - [`moe/allreduce_latent_rmsnorm_up_proj_h3584_n896_ranks8`](moe/allreduce_latent_rmsnorm_up_proj_h3584_n896_ranks8/README.md):
   the MoE tail on eight ranks: latent all-reduce + RMSNorm + the hidden-shard up projection of the shared output.
 - [`moe/layer_tail_k2_h7168_ranks8`](moe/layer_tail_k2_h7168_ranks8/README.md): one decode layer's whole tail in one
   persistent kernel on eight ranks: o_proj, AttnRes, router, shared + routed MXFP4 experts, latent norm, up projection.
+- [`moe/expert_routing_common`](moe/expert_routing_common/README.md): the expert routing entry (`expert_routing`,
+  `prepare_expert_routing`): gate, top-k, a rank's expert sort and MXFP8 rows.
 - [`moe/router_topk_common`](moe/router_topk_common/README.md): the sqrt-softplus top-k router entry (`router_topk`,
   `prepare_router_topk`).
 - [`moe/mxfp4_experts_common`](moe/mxfp4_experts_common/README.md): MXFP8 x MXFP4 routed-expert entries
