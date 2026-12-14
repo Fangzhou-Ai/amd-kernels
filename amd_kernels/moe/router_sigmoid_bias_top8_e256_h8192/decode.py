@@ -1,23 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Decode routing launch (up to ``MAX_M`` rows): gate GEMM, top-8, the local experts' sort and the MXFP8 activations
-in one launch of 256 workgroups.
+"""Decode routing launch (up to ``MAX_M`` rows): gate GEMM, top-8, the local experts' sort and the MXFP8 rows in one
+launch of 64-256 workgroups.
 
 GEMM: workgroup (tile, K slice, row split) owns 64 experts x ``NBK`` 64-K blocks x its rows; wave w takes the 16
-experts of fragment 4 tile + w (shuffled weights, one contiguous 1 KB load per fragment and 32-K step, all blocks
-issued at once), the rows go HBM / L2 -> LDS by ``buffer_load ... lds`` (the swizzled fragments of ``prefill.py``).
-Each workgroup stores its fp32 partials to slab [K slice, rows, 256] with the call's parity in each word's lowest
-mantissa bit (the hand-off of ``router_sigmoid_bias_top16_e896_h7168``: a workgroup's flag advances once a call, so the
-previous call's words, never an older one's, carry the other parity), every row of its fragments (rows past M repeat the
-last row), so a call overwrites every word.
+experts of fragment 4 tile + w (shuffled gate: one contiguous 1 KB load per fragment and 32-K step, all issued at once),
+the rows go HBM / L2 -> LDS by ``buffer_load ... lds`` (the swizzled fragments of ``prefill.py``). Each workgroup
+stores its fp32 partials to slab [K slice, rows, 256] with the call's parity in each word's lowest mantissa bit (the
+hand-off of ``router_sigmoid_bias_top16_e896_h7168``: a workgroup's epoch word advances once a call, so the previous
+call's words, never an older one's, carry the other parity), every row of its fragments (rows past M repeat the last
+row), so a call overwrites every word.
 
 Top-8: token t is taken by wave t % 4 of the t // 4-th workgroup of tiles 0-2; lane l loads experts 4 l .. 4 l + 3 of
-all K slices until every word carries the parity, sums them in slice order, and 8 rounds of a wave max over the lanes'
-best choices pick the slots (equal choices: the lowest lane, then the lowest j, so the lower id).
+all K slices until every word carries the parity and sums them in slice order; 8 rounds of a DPP max over the lanes'
+best order-preserving keys pick the slots (equal choices: the lowest lane, then the lowest j, so the lower id). Every
+token slot of the row tier then publishes its 8 routes (id | parity << 31, weight; slots past M too, so a call rewrites
+every published word).
 
-Sort: each consumer workgroup counts itself in a ticket (agent scope, after its top-8 stores are acknowledged); the last
-one sorts all routes as ``sort.compile_scatter`` (route order, padded to ``block_m``) and resets the ticket. Tile-3
-workgroups quantize their rows' K slice from the LDS tile after their partials are stored.
+Sort: workgroup ``SORT_WG`` loads the published routes until all carry the parity, counts them per (wave, 64-route
+chunk, expert) by the 5 key-bit ballots of ``sort.py``, scans, and writes every route's row (route order, experts
+padded to ``block_m``), the padding rows, the block experts and the valid row count. Tile-3 workgroups quantize their
+rows' K slice from the LDS tile after their partials are stored.
 """
 import functools
 

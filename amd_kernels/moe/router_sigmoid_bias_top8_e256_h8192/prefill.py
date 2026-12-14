@@ -3,13 +3,14 @@
 """Prefill routing launch: one workgroup per 64 rows computes the router logits of all 256 experts (bf16 MFMA, fp32),
 the MXFP8 quant of its rows, the top-8 and the tile's local expert counts (``sort.compile_scatter``'s table).
 
-K loop: the 64-row activation tile goes HBM -> LDS by asynchronous ``buffer_load ... lds`` into a ring of ``R`` slots
-of one 64-K block (the swizzled fragment layout of ``router_sigmoid_bias_top16_e896_h7168``); wave w owns experts
-64 w .. 64 w + 63 and loads their weight fragments straight into VGPRs (``P`` blocks ahead, L2 hits: every workgroup
-streams the same 4 MB). Per block a wave issues its 2 DMAs and 8 weight loads, so ``vmcnt`` 10 covers the block it
-consumes; past the last block the loads repeat block 127 into dead slots, so the loop has no tail. Wave w quantizes
-row fragment w from the operand registers it already holds (32-column groups = one MFMA K step over the 4 lane
-groups).
+Waves: 4 compute waves and one producer. The producer streams the 64-row activation tile HBM -> LDS by asynchronous
+``buffer_load ... lds`` into a ring of ``ring(BM)`` 64-K blocks (the swizzled fragments of
+``router_sigmoid_bias_top16_e896_h7168``) with its own vmcnt, so the ring's depth is not tied to the weight loads'
+waits (vmcnt counts in order). Compute wave w owns experts 64 w .. 64 w + 63 and loads their fragments of the shuffled
+gate straight into VGPRs, ``P`` blocks ahead (L2 hits: every workgroup streams the same 4 MB); the loop is unrolled by
+P + 1 so the carried weight sets come back in their own registers. Past the last block the loads repeat block 127 into
+dead slots, so the loop has no tail. Wave w quantizes row fragment w (a 32-column group is one MFMA K step over the 4
+lane groups; amax on the packed bf16 magnitudes, ``v_cvt_scalef32_pk_fp8_bf16``); gfx9 counts its stores in vmcnt.
 
 Epilogue: the logits go to LDS (row stride 260 words); 4 lanes per row each keep a sorted top-8 of 64 experts
 (choice descending, a strict compare keeps the lower id first on equal choices), two bitonic merges with the xor-1
@@ -316,48 +317,48 @@ def compile_route_prefill(skel: int = 0, P: int = 3, BM: int = 64):
             _barrier()
         if const_expr(not skel & 32):
             for ps in range_constexpr(BM // TT):
-              if tx < 64 * NWC:
-                t = tx // 4 + TT * ps
-                q = tx % 4
-                vals = [fx.Float32(float("-inf"))] * TOPK
-                ids = [fx.Int32(E)] * TOPK
-                for i in range_constexpr(16):
-                    e0 = 4 * (q + 4 * i)
-                    lg = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(lds_base + (t * LS + e0) * 4), alignment=16))
-                    bv = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(bias_base + e0 * 4), alignment=16))
-                    for j in range_constexpr(4):
-                        c = sigmoid(fx.Float32(lg[j])) + fx.Float32(bv[j])
-                        vals, ids = top8_insert(vals, ids, c, e0 + j)
-                vals, ids = top8_merge(vals, ids, 1)
-                vals, ids = top8_merge(vals, ids, 2)
-                sg = [sigmoid(fx.Float32(llvm.load(T.f32, _lds_ptr(lds_base + (t * LS + ids[k]) * 4))))
-                      for k in range_constexpr(TOPK)]
-                total = sg[0]
-                for k in range_constexpr(1, TOPK):
-                    total = total + sg[k]
-                mul = i32_scale.bitcast(fx.Float32) / total
-                wts = [s * mul for s in sg]
-                row = row0 + t
-                ok = row < i32_m
-                ow, oi = [], []
-                for h in range_constexpr(2):
-                    wsel, isel = wts[h], ids[h]
-                    for qq in range_constexpr(1, 4):
-                        wsel = (q == qq).select(wts[2 * qq + h], wsel)
-                        isel = (q == qq).select(ids[2 * qq + h], isel)
-                    ow.append(wsel)
-                    oi.append(isel)
-                out_bytes = i32_m * (TOPK * 4)
-                twr = buffer_ops.create_buffer_resource_from_addr(arg_tw, num_records_bytes=out_bytes)
-                tir = buffer_ops.create_buffer_resource_from_addr(arg_tid, num_records_bytes=out_bytes)
-                off = (row * TOPK + 2 * q) * 4
-                buffer_ops.buffer_store(Vec.from_elements([ow[0].bitcast(fx.Int32), ow[1].bitcast(fx.Int32)], fx.Int32), twr,
-                                        off, offset_is_bytes=True, mask=ok)
-                buffer_ops.buffer_store(Vec.from_elements(oi, fx.Int32), tir, off, offset_is_bytes=True, mask=ok)
-                for h in range_constexpr(2):
-                    le = oi[h] - i32_eoff
-                    loc = ok & (le >= 0) & (le < NE)
-                    _lds_atomic_add(cnt_base + (ps * (NE + 1) + loc.select(le, fx.Int32(NE))) * 4, 1)
+                if tx < 64 * NWC:
+                    t = tx // 4 + TT * ps
+                    q = tx % 4
+                    vals = [fx.Float32(float("-inf"))] * TOPK
+                    ids = [fx.Int32(E)] * TOPK
+                    for i in range_constexpr(16):
+                        e0 = 4 * (q + 4 * i)
+                        lg = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(lds_base + (t * LS + e0) * 4), alignment=16))
+                        bv = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(bias_base + e0 * 4), alignment=16))
+                        for j in range_constexpr(4):
+                            c = sigmoid(fx.Float32(lg[j])) + fx.Float32(bv[j])
+                            vals, ids = top8_insert(vals, ids, c, e0 + j)
+                    vals, ids = top8_merge(vals, ids, 1)
+                    vals, ids = top8_merge(vals, ids, 2)
+                    sg = [sigmoid(fx.Float32(llvm.load(T.f32, _lds_ptr(lds_base + (t * LS + ids[k]) * 4))))
+                          for k in range_constexpr(TOPK)]
+                    total = sg[0]
+                    for k in range_constexpr(1, TOPK):
+                        total = total + sg[k]
+                    mul = i32_scale.bitcast(fx.Float32) / total
+                    wts = [s * mul for s in sg]
+                    row = row0 + t
+                    ok = row < i32_m
+                    ow, oi = [], []
+                    for h in range_constexpr(2):
+                        wsel, isel = wts[h], ids[h]
+                        for qq in range_constexpr(1, 4):
+                            wsel = (q == qq).select(wts[2 * qq + h], wsel)
+                            isel = (q == qq).select(ids[2 * qq + h], isel)
+                        ow.append(wsel)
+                        oi.append(isel)
+                    out_bytes = i32_m * (TOPK * 4)
+                    twr = buffer_ops.create_buffer_resource_from_addr(arg_tw, num_records_bytes=out_bytes)
+                    tir = buffer_ops.create_buffer_resource_from_addr(arg_tid, num_records_bytes=out_bytes)
+                    off = (row * TOPK + 2 * q) * 4
+                    buffer_ops.buffer_store(Vec.from_elements([ow[0].bitcast(fx.Int32), ow[1].bitcast(fx.Int32)], fx.Int32), twr,
+                                            off, offset_is_bytes=True, mask=ok)
+                    buffer_ops.buffer_store(Vec.from_elements(oi, fx.Int32), tir, off, offset_is_bytes=True, mask=ok)
+                    for h in range_constexpr(2):
+                        le = oi[h] - i32_eoff
+                        loc = ok & (le >= 0) & (le < NE)
+                        _lds_atomic_add(cnt_base + (ps * (NE + 1) + loc.select(le, fx.Int32(NE))) * 4, 1)
         fx.rocdl.s_waitcnt(lgkmcnt=0)
         _barrier()
         if const_expr(not skel & 32):
