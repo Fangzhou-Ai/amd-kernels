@@ -98,6 +98,15 @@ def _load8(rsrc, off, soff, plane=64):
     return Vec.from_elements([lo[j] for j in range(4)] + [hi[j] for j in range(4)], fx.Int32)
 
 
+def _load_u8(rsrc, off, soff):
+    """One activation-scale byte for this lane, zero-extended by the load itself: no VALU between the load and its
+    MFMA, so the compiler cannot place a wait for it right behind the load."""
+    from flydsl._mlir.dialects import arith
+
+    v = buffer_ops.buffer_load(rsrc, off, vec_width=1, dtype=ir.IntegerType.get_signless(8), soffset_bytes=soff)
+    return fx.Int32(arith.extui(T.i32, _raw(v)))
+
+
 def _dma(rsrc, lds_addr, voff, soff):
     """Async ``buffer_load ... lds``: 16 bytes per lane into LDS at the wave-uniform ``lds_addr`` + 16 * lane; the
     caller closes the stage with ``asyncmark`` and waits with ``wait_asyncmark``."""
@@ -310,11 +319,7 @@ def _gemm1_tile(*, kw, pf, bm, ni, nbuf, signal=False, nwv=4, ne=E, hot=False):
                         aa = [_load8(ar, ad[mi], k * 128) for mi in range_constexpr(mr)]
                     sa = None
                     if const_expr(not nbuf):
-                        if const_expr(k % sag == 0):
-                            for mi in range_constexpr(mr):
-                                sav[mi] = Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=sag, dtype=fx.Int32,
-                                                                     soffset_bytes=k * 4))
-                        sa = [(fx.Int32(sav[mi][k % sag]) >> (q16 * 8)) & 255 for mi in range_constexpr(mr)]
+                        sa = [_load_u8(sr, sd[mi] * 4 + q16, k * 4) for mi in range_constexpr(mr)]
                     bb = [buffer_ops.buffer_load(wr, wd[j], vec_width=4, dtype=fx.Int32, soffset_bytes=k * 1024,
                                                  cache_modifier=wcm) for j in range_constexpr(ni)]
                     if const_expr(k % 2 == 0):
@@ -549,9 +554,7 @@ def _gemm2_tile(*, tn, bm, pf, nbuf, signal=0, rows_out=False, combine=True, hot
                 if const_expr(nbuf):
                     return None, None
                 aa = [_load8(ar, ad[mi], k * 2048, 1024) for mi in range_constexpr(mr)]
-                sa = [(fx.Int32(buffer_ops.buffer_load(sr, sd[mi], vec_width=1, dtype=fx.Int32,
-                                                       soffset_bytes=k * 64)) >> (q16 * 8)) & 255
-                      for mi in range_constexpr(mr)]
+                sa = [_load_u8(sr, sd[mi] * 4 + q16, k * 64) for mi in range_constexpr(mr)]
                 return aa, sa
 
             def lds_sa(k):
@@ -877,8 +880,9 @@ def compile_experts(*, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot=False, nwv=4, cw
         bid = fx.Int32(fx.block_idx.x)
         ready = _tensor_addr(READY)
         done = ready + fx.Int64(nmb) * READY_STRIDE
-        n1 = nmb * c1
-        n2 = nmb * c2
+        live = fx.Int32(fx.rocdl.readfirstlane(T.i32, _raw(fx.Int32(NV[0])))) // bm
+        n1 = live * c1
+        n2 = live * c2
         if bid < n1:
             g1(base, bid, A, AS, W13, WS13, Q, S, IDS, EIDS, NV, m, rows, nmb, ready)
         else:
@@ -886,7 +890,7 @@ def compile_experts(*, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot=False, nwv=4, cw
                 g2(base, bid - n1, Q, S, W2, WS2, OUT if rows_out else SLOTS, IDS, WT, EIDS, NV, m, rows, nmb, ready,
                    done)
             else:
-                if const_expr(not rows_out):
+                if const_expr(not rows_out) & (bid - n1 - n2 < COMBINE_WGS):
                     cm(base, bid - n1 - n2, TID, TW, SCALE, SLOTS, OUT, m, eps_bits.bitcast(fx.Float32), done,
                        fx.Int32(NV[0]) // bm, (m < COMBINE_WGS).select(m, fx.Int32(COMBINE_WGS)), e_off)
 
