@@ -150,6 +150,10 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 
 ## Attention
 
+- [`attention/fp8kv_prefill_common`](attention/fp8kv_prefill_common/README.md): the paged FP8-KV prefill attention
+  entry, routed by (head_dim, query heads per KV head, page size).
+- [`attention/fp8kv_prefill_gqa8_d128_p32`](attention/fp8kv_prefill_gqa8_d128_p32/README.md): causal prefill over a
+  paged e4m3 cache (prefix + new block in one launch, FP8 MFMA), 8 query heads per KV head, 32-token pages.
 - [`attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16`](attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16/README.md):
   sparse prefill attention over the NVFP4 KV cache, 1 or 2 KV heads per GPU (TP4 / TP2; bf16, fp16 or fp8 compute).
 - [`attention/nvfp4_sparse_decode_gqa16_d128_p128_top16`](attention/nvfp4_sparse_decode_gqa16_d128_p128_top16/README.md):

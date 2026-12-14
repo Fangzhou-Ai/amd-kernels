@@ -1,8 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+
+# Portions adapted from ROCm/aiter (https://github.com/ROCm/aiter),
+# aiter/ops/flydsl/kernels/fmha_gfx950/flash_attn_fp8_gfx950.py at amd-aiter 0.1.30.post2:
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 FlyDSL Project Contributors
 # Modifications Copyright (C) 2026 Advanced Micro Devices, Inc.
 
-"""gfx950 DUALWAVE_SWP FP8 flash attention."""
+"""Causal prefill attention over a paged e4m3 KV cache (gfx950, FP8 x FP8 MFMA), one launch for prefix + new block.
+
+The dual-wave software pipeline (8 waves, 256 query rows of one head per workgroup, two 64-key tiles per iteration
+through a 6-deep LDS ring, lazy online-softmax rescale, split-K with a combine kernel) is adapted from AITER's gfx950
+FlyDSL fp8 flash attention. Changed here: K/V come straight from the paged cache (per-page buffer descriptors built on
+the scalar unit, sized to the sequence end so rows past it read zeros; page ids through constant-space s_loads one
+iteration ahead), queries sit bottom-right of their sequence's KV (prefix + causal new block), and the softmax row sum
+is an extra PV MFMA with an all-ones operand instead of VALU adds (the loop is VALU-bound).
+"""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
