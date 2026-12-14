@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Ergo sliding-window (window 512) verify attention over bf16 pages, 8 query heads per KV head (FlyDSL, gfx950)."""
+"""Ergo sliding-window verify attention over bf16 pages, 8 query heads per KV head (FlyDSL, gfx950)."""
 
-__all__ = ["swa_decode_bf16kv"]
+MAX_QL = 9  # query rows per request
+MAX_WINDOW = 512  # the K slots of a workgroup's chunks fill LDS at this window
+
+__all__ = ["MAX_QL", "MAX_WINDOW", "layer_blocker", "swa_decode_bf16kv"]
 
 
 def __getattr__(name):
-    if name in __all__:
+    if name in ("layer_blocker", "swa_decode_bf16kv"):
         from . import host
 
         return getattr(host, name)

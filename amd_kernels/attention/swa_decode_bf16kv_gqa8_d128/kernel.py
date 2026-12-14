@@ -34,6 +34,7 @@ Numerics: bf16 Q and K, fp32 scores, exp2 softmax in fp32, P rounded to bf16, fp
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from amd_kernels.common import buffer_ops
+from amd_kernels.warm_up import launcher
 from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import llvm as _llvm
@@ -185,6 +186,7 @@ def _realtime():
     return fx.Int32(fx.Int64(_llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], [])))
 
 
+@launcher
 def compile_swa_decode_bf16kv(ql: int, splits: int, window: int, causal: bool, block_size: int, cg: int,
                               waves: int, xcds: int, timing: int = 0):
     """``ql`` query rows per request (1..9), ``splits`` workgroups per (request, KV head, column group) over the
