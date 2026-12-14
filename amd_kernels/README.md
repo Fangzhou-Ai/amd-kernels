@@ -282,6 +282,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   lookup over eight shards without an all-reduce.
 - [`embedding/vocab_gather_gemma_mxfp8_h6144`](embedding/vocab_gather_gemma_mxfp8_h6144/README.md): the same lookup +
   Gemma norm + MXFP8 quant in one launch.
+- [`embedding/vocab_embed_rmsnorm_f32_h8192`](embedding/vocab_embed_rmsnorm_f32_h8192/README.md): fp32 vocabulary
+  lookup (replicated table or mapped shards, no all-reduce) + the first input RMSNorm, hidden 8192.
 - [`activation/swiglu_oai_mxfp8_i3072`](activation/swiglu_oai_mxfp8_i3072/README.md): SwiGLU + MXFP8 quant for the
   TP4 down GEMM (I 3072).
 - [`activation/swiglu_oai_mxfp8_i6144`](activation/swiglu_oai_mxfp8_i6144/README.md): SwiGLU + MXFP8 quant for the
@@ -420,6 +422,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   MLP shard (gate_up + SwiGLU, down) on packed bf16 operands.
 - [`decoder/dense_mxfp8_decoder_common`](decoder/dense_mxfp8_decoder_common/README.md): the dense MXFP8 decoder
   entry (`prepare_dense_decoder`).
+- [`decoder/aux_hidden_store_bf16_h8192`](decoder/aux_hidden_store_bf16_h8192/README.md): a target layer's fp32
+  residual as bf16 into its column slice of the draft's aux staging buffer, hidden 8192.
 
 ## Shared code
 
