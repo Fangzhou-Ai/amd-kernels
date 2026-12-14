@@ -51,7 +51,9 @@ def main():
     ap.add_argument("--iters", type=int, default=50)
     args = ap.parse_args()
     from vllm import _custom_ops as ops
-    from vllm.v1.attention.ops.triton_reshape_and_cache_flash import triton_reshape_and_cache_flash
+    from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+        triton_reshape_and_cache_flash,
+    )
 
     nkv, page = args.nkv, args.page
     cs = torch.randn(400_000, D, device="cuda").bfloat16()
@@ -71,6 +73,7 @@ def main():
             ins.append((kv, pos, slots, caches))
 
         def stock(kv, pos, slots, caches):
+            n = kv.shape[0]
             all_kv = kv.view(n, L, 2, nkv, D).permute(2, 1, 0, 3, 4).contiguous()
             all_k, all_v = all_kv[0], all_kv[1]
             k_n = torch.empty_like(all_k)
