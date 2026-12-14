@@ -515,7 +515,7 @@ def build_flash_attn_dualwave_swp_fp8_module(
             O if lse is None else lse,
             batch_size,
             seq_len,
-            BlockTable.shape[-1],
+            BlockTable.stride(0),
             DEFAULT_STRIDE_Q_N,
             page_stride,
             softmax_scale,
