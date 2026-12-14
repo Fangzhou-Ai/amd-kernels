@@ -44,29 +44,31 @@ SC1 = 0x10  # agent-scope (cross-XCD) stores and loads of the hand-off
 FLAG_WORDS = MAX_GRID  # one epoch word per workgroup
 KEY_BITS = (NE - 1).bit_length()
 SORT_WG = 3  # tile 3, K slice 0, row split 0: present in every grid
-# row fragments -> (K slices, row splits); 4 column tiles x K slices x row splits workgroups
-CONFIG = {mt: (16, 1) if mt <= 4 else (16, 2) if mt <= 9 else (16, 4) for mt in range(1, MAX_M // 16 + 1)}
+# row fragments -> (K slices, row splits); 4 column tiles x K slices x row splits workgroups; measured, graph replay over
+# cold gates (sweep in the benchmark directory)
+CONFIG = {mt: (16, 1) if mt == 1 else (16, 2) if mt == 2 else (8, 8) if mt == 14 else (16, 4)
+          for mt in range(1, MAX_M // 16 + 1)}
 DPP_TREE = (0xB1, 0x4E, 0x141, 0x140, 0x142, 0x143)
 
 
-def config(mt: int):
-    ks, ms = CONFIG[mt]
+def config(mt: int, split: tuple | None = None):
+    ks, ms = split or CONFIG[mt]
     mtp = -(-mt // ms)
     return ks, ms, mtp, NB // ks
 
 
-def slab_rows(mt: int) -> int:
-    ks, ms, mtp, _ = config(mt)
+def slab_rows(mt: int, split: tuple | None = None) -> int:
+    ks, ms, mtp, _ = config(mt, split)
     return ms * mtp * 16
 
 
-def partial_bytes(mt: int) -> int:
+def partial_bytes(mt: int, split: tuple | None = None) -> int:
     """The slabs, then the published routes (id | parity << 31, weight) of the largest call."""
-    return config(mt)[0] * slab_rows(mt) * E * 4 + MAX_M * TOPK * 8
+    return config(mt, split)[0] * slab_rows(mt, split) * E * 4 + MAX_M * TOPK * 8
 
 
-def grid(mt: int) -> int:
-    ks, ms, _, _ = config(mt)
+def grid(mt: int, split: tuple | None = None) -> int:
+    ks, ms, _, _ = config(mt, split)
     return 4 * ks * ms
 
 
@@ -102,12 +104,12 @@ def _same_mask(k, r, routes):
 
 @functools.cache
 @launcher
-def compile_route_decode(mt: int, block_m: int, skel: int = 0):
+def compile_route_decode(mt: int, block_m: int, skel: int = 0, split: tuple | None = None):
     """The whole decode routing of ``16 (mt - 1) < M <= 16 mt`` rows; ``skel`` (floors, outputs meaningless) 1: no sort or
     quant, 3: no consumers either, 8: no quant, 16: no sort."""
-    KS, MS, MTP, NBK = config(mt)
-    SR = slab_rows(mt)
-    G = grid(mt)
+    KS, MS, MTP, NBK = config(mt, split)
+    SR = slab_rows(mt, split)
+    G = grid(mt, split)
     shift = block_m.bit_length() - 1
     LDS_X = NBK * MTP * 2048
     XD = 2 * MTP  # activation DMAs per block
@@ -125,7 +127,7 @@ def compile_route_decode(mt: int, block_m: int, skel: int = 0):
         bend: fx.Array[fx.Int32, NE + 1, 16]
         misc: fx.Array[fx.Int32, 4, 16]
 
-    name = f"moe_route_decode_e{E}_h{H}_top{TOPK}_mt{mt}_bm{block_m}" + (f"_skel{skel}" if skel else "")
+    name = (f"moe_route_decode_e{E}_h{H}_top{TOPK}_mt{mt}_bm{block_m}_ks{KS}_ms{MS}" + (f"_skel{skel}" if skel else ""))
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])
     def kernel(arg_x: fx.Int64, arg_w: fx.Int64, arg_bias: fx.Int64, arg_part: fx.Int64, arg_flags: fx.Int64,
