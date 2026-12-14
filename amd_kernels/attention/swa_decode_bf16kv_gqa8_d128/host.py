@@ -26,8 +26,8 @@ def _run_compiled(exe, *args):
 
 
 @functools.cache
-def _get_kernel(ql, splits, window, causal, block_size, cg, waves, xcds):
-    return _kernel.compile_swa_decode_bf16kv(ql, splits, window, causal, block_size, cg, waves, xcds)
+def _get_kernel(ql, splits, window, causal, block_size, cg, waves, xcds, timing=0):
+    return _kernel.compile_swa_decode_bf16kv(ql, splits, window, causal, block_size, cg, waves, xcds, timing)
 
 
 @functools.cache
@@ -42,13 +42,17 @@ def _cu_count(device):
 
 
 def plan(num_reqs: int, ql: int, window: int) -> tuple[int, int, int]:
-    """(splits, column tiles per workgroup, waves) of a launch."""
-    nt = (ql * _kernel.HG + 15) // 16
-    return 1, 1, 4
+    """(splits, column tiles per workgroup, waves) of a launch: graph-timed on MI355X, 7 and 9 rows, window 512,
+    1..32 requests (kernels/attn-swa/logs/bench_verify_sweep.log)."""
+    if num_reqs <= 16:
+        return 3, 1, 4
+    if num_reqs <= 24:
+        return 2, 1, 4
+    return 2, 2, 4
 
 
 def swa_decode_bf16kv(q, kv_cache, block_table, seq_lens, query_start_loc, max_query_len, sm_scale, window, causal,
-                      output, splits=None, cg=None, waves=None, xcd_count=None):
+                      output, splits=None, cg=None, waves=None, xcd_count=None, timing=0):
     """Request r's rows ``query_start_loc[r] .. [r + 1]`` (at most ``max_query_len`` <= 9) are the last positions of
     its sequence; row p sees keys ``p - window < k <= p`` (non-causal: ``k < seq_len``). ``q``/``output``
     [rows, H, 128] bf16, ``kv_cache`` [pages, Hkv, page, 256] bf16 (K then V per token)."""
@@ -67,12 +71,12 @@ def swa_decode_bf16kv(q, kv_cache, block_table, seq_lens, query_start_loc, max_q
     nt = (max_query_len * _kernel.HG + 15) // 16
     ncg = (nt + cg - 1) // cg
     group = xcds if xcds else 1
-    grid_reqs = -(-num_reqs // group) * group
+    grid_groups = -(-(num_reqs * ncg) // group) * group
     part, cnt = _buffers(q.device)
-    assert grid_reqs * num_kv_heads * ncg * splits * cg <= MAX_PART_ROWS or splits == 1
+    assert grid_groups * num_kv_heads * splits * cg <= MAX_PART_ROWS or splits == 1
     c = float(np.float32(sm_scale) * np.float32(_kernel.LOG2E))
-    exe = _get_kernel(max_query_len, splits, window, causal, block_size, cg, waves, xcds)
+    exe = _get_kernel(max_query_len, splits, window, causal, block_size, cg, waves, xcds, timing)
     _run_compiled(exe, q.data_ptr(), kv_cache.data_ptr(), block_table.data_ptr(), seq_lens.data_ptr(),
                   query_start_loc.data_ptr(), output.data_ptr(), part.data_ptr(), cnt.data_ptr(), part.numel() * 4,
                   num_reqs, rows, num_heads, num_kv_heads, block_table.stride(0), kv_cache.stride(0) * 2,
-                  kv_cache.stride(1) * 2, c, grid_reqs * ncg * splits, torch.cuda.current_stream(q.device))
+                  kv_cache.stride(1) * 2, c, grid_groups * splits, torch.cuda.current_stream(q.device))
