@@ -890,8 +890,8 @@ def compile_experts(*, bm, kw, pf1, ni, nb1, tn2, pf2, nb2, hot=False, nwv=4, cw
                 g2(base, bid - n1, Q, S, W2, WS2, OUT if rows_out else SLOTS, IDS, WT, EIDS, NV, m, rows, nmb, ready,
                    done)
             else:
-                if const_expr(not rows_out) & (bid - n1 - n2 < COMBINE_WGS):
-                    cm(base, bid - n1 - n2, TID, TW, SCALE, SLOTS, OUT, m, eps_bits.bitcast(fx.Float32), done,
+                if const_expr(not rows_out) & (bid >= nmb * (c1 + c2)):
+                    cm(base, bid - nmb * (c1 + c2), TID, TW, SCALE, SLOTS, OUT, m, eps_bits.bitcast(fx.Float32), done,
                        fx.Int32(NV[0]) // bm, (m < COMBINE_WGS).select(m, fx.Int32(COMBINE_WGS)), e_off)
 
     @flyc.jit
