@@ -123,6 +123,7 @@ def _vllm(kv, bt, q, lq, P):
                 co, cl = to, tl
         merge_attn_states(output=out, prefix_output=co, prefix_lse=cl, suffix_output=o, suffix_lse=lse)
 
+    run.out = out
     return run
 
 
@@ -144,6 +145,7 @@ def _unified(kv, bt, q, lq, L):
                           block_table=bt, softcap=0.0, q_descale=one.view(1), k_descale=one.expand(1, 1),
                           v_descale=one.expand(1, 1), sinks=None)
 
+    run.out = out
     return run
 
 
