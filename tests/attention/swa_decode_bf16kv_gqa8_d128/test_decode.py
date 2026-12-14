@@ -142,3 +142,18 @@ def test_graph_replay(reqs):
         eager = swa_decode_bf16kv(b[4], pool, t, b[2], b[3], ql, SM_SCALE, W, True)
         assert torch.equal(out.view(torch.int16), eager.view(torch.int16))
         check(out, [pool, t, b[2], b[3], b[4]], True, f"graph R{reqs}")
+
+
+@torch.inference_mode()
+def test_q_from_fused_qkv():
+    """q as vLLM passes it: the first 1024 columns of the [rows, 1280] qkv output (row stride 1280)."""
+    require_gfx950()
+    gen = torch.Generator().manual_seed(77)
+    pool, bt, seq_lens, qsl, q = make_batch(10, 9, gen)
+    qkv = torch.randn((q.shape[0], 1280), device="cuda").bfloat16()
+    qkv[:, :1024] = q.view(q.shape[0], -1)
+    qv = qkv[:, :1024].view(-1, HG, D)
+    assert not qv.is_contiguous()
+    a = swa_decode_bf16kv(qv, pool, bt, seq_lens, qsl, 9, SM_SCALE, W, True)
+    b = swa_decode_bf16kv(q, pool, bt, seq_lens, qsl, 9, SM_SCALE, W, True)
+    assert torch.equal(a.view(torch.int16), b.view(torch.int16))

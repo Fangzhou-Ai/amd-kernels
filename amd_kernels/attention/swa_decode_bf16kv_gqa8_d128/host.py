@@ -52,10 +52,10 @@ def _swa_decode_bf16kv(q, kv_cache, block_table, seq_lens, query_start_loc, max_
                        output=None, *, splits=None, cg=None, waves=None, xcd_count=None, timing=0):
     rows, num_heads, head_dim = q.shape
     num_reqs = seq_lens.shape[0]
-    output = torch.empty_like(q) if output is None else output
+    output = torch.empty(q.shape, dtype=q.dtype, device=q.device) if output is None else output
     if rows == 0 or num_reqs == 0:
         return output
-    assert head_dim == _kernel.D and q.dtype == torch.bfloat16 and q.is_contiguous()
+    assert head_dim == _kernel.D and q.dtype == torch.bfloat16 and q.stride(2) == 1 and q.stride(1) == head_dim
     assert output.shape == q.shape and output.dtype == torch.bfloat16 and output.is_contiguous()
     num_kv_heads, block_size = kv_cache.shape[1], kv_cache.shape[2]
     assert kv_cache.dtype == torch.bfloat16 and kv_cache.shape[3] == _kernel.TOK_E
@@ -81,7 +81,7 @@ def _swa_decode_bf16kv(q, kv_cache, block_table, seq_lens, query_start_loc, max_
     _run_compiled(exe, q.data_ptr(), kv_cache.data_ptr(), block_table.data_ptr(), seq_lens.data_ptr(),
                   query_start_loc.data_ptr(), output.data_ptr(), part.data_ptr(), cnt.data_ptr(), part.numel() * 4,
                   num_reqs, rows, num_heads, num_kv_heads, block_table.stride(0), kv_cache.stride(0) * 2,
-                  kv_cache.stride(1) * 2, c, grid_groups * splits, torch.cuda.current_stream(q.device))
+                  kv_cache.stride(1) * 2, c, q.stride(0), grid_groups * splits, torch.cuda.current_stream(q.device))
     return output
 
 
@@ -106,8 +106,8 @@ def _inputs(mode, n, q, kv_cache, block_table, seq_lens, query_start_loc, max_qu
 
 swa_decode_bf16kv = entry("attention/swa_decode_bf16kv_gqa8_d128", mode=_mode, sizes=_sizes, inputs=_inputs)(
     _swa_decode_bf16kv)
-swa_decode_bf16kv.__doc__ = """Sliding-window attention of each request's last rows (``reference.py``): ``q`` /
-``output`` [rows, 8 Hkv, 128] bf16, ``kv_cache`` [pages, Hkv, page, 256] bf16 (K then V per token, page a multiple
+swa_decode_bf16kv.__doc__ = """Sliding-window attention of each request's last rows (``reference.py``): ``q``
+[rows, 8 Hkv, 128] bf16 (any row stride: the q columns of a fused qkv), ``output`` the same shape contiguous, ``kv_cache`` [pages, Hkv, page, 256] bf16 (K then V per token, page a multiple
 of 32), int32 ``block_table`` [reqs, blocks], ``seq_lens`` [reqs], ``query_start_loc`` [reqs + 1], at most 9 rows per
 request, window <= 512. Returns ``output`` (allocated when None). CUDA-graph safe; deterministic."""
 
