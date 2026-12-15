@@ -6,12 +6,12 @@ One expert-parallel rank's routed experts of a 256-expert top-8 MoE whose expert
 expert output gets an RMSNorm with that expert's scale before the weighted top-k sum (Amazon Ergo): 32 local experts
 (the count is the weights' first dimension, up to 64), hidden 8192, intermediate 4096, FlyDSL only. Weights MXFP4
 (e2m1 + e8m0 per 32 K) in the layouts of AITER's `shuffle_weight_a16w4` / `shuffle_scale_a16w4` with `gate_up=False`
-(the MXFP4 MoE weights a serving stack already shuffled for AITER serve as they are); activations MXFP8 (e4m3 + e8m0 per 32) or bf16 (quantized in the
-routing launch). Per route: GEMM1 on the scaled FP4 x FP8 MFMA (fp32), `relu(g)^2` in fp32, requantized to MXFP8 in
-the GEMM1 epilogue, GEMM2, one bf16 rounding. The combine normalizes each slot over its row with its expert's scale
-(`bf16(y * rsqrt(mean(y^2) + eps) * scale)`), weights it and sums a token's 8 slots in slot order (fp32, one
-rounding). No output atomics: runs are bitwise repeatable, graph replay equals eager. Contract: `reference.py`
-(cosine >= 0.99999).
+(the MXFP4 MoE weights a serving stack already shuffled for AITER serve as they are); activations MXFP8 (e4m3 + e8m0
+per 32) or bf16 (quantized in the routing launch). Per route: GEMM1 on the scaled FP4 x FP8 MFMA (fp32), `relu(g)^2`
+in fp32, requantized to MXFP8 in the GEMM1 epilogue, GEMM2, one bf16 rounding. The combine normalizes each slot over
+its row with its expert's scale (`bf16(y * rsqrt(mean(y^2) + eps) * scale)`), weights it and sums a token's 8 slots in
+slot order (fp32, one rounding). No output atomics: runs are bitwise repeatable, graph replay equals eager. Contract:
+`reference.py` (cosine >= 0.99999).
 
 In: the router's `topk_ids` as local ids (an id outside [0, E), such as -1 or another rank's expert, contributes
 zero), FP32 `topk_weights`, FP32 `norm_scale [E, 8192]`. Out: bf16 `[n, 8192]`, or with `return_slots` the
@@ -32,18 +32,14 @@ unnormalized slots.
 
 One MI355X, one TP8 + EP8 rank (256 experts, 32 local, so about one route in eight is local), bf16 tokens, graph
 replay over 8 layers of distinct weights (cold: 9 GB rotated), median us per layer; skewed: odds ~ 1 / (rank + 1)
-over the 256 experts; previous: the fused launch with its dead tiles between the GEMM1 and GEMM2 tiles.
+over the 256 experts.
 
 | T tokens | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 224 | 288 |
 |---|---|---|---|---|---|---|---|---|---|
 | uniform | 57.5 | 76.8 | 118.7 | 167.2 | 176.1 | 186.9 | 193.1 | 201.6 | 230.9 |
-| uniform, previous | 61.2 | 79.8 | 121.6 | 174.3 | 182.8 | 194.0 | 198.9 | 209.0 | 235.1 |
 | skewed | 42.6 | 62.3 | 79.6 | 115.0 | 128.0 | 162.8 | 176.4 | 210.1 | 220.8 |
-| skewed, previous | 46.3 | 64.9 | 84.4 | 121.4 | 133.4 | 167.5 | 180.9 | 212.5 | 217.7 |
 
-Prefill launches (single call, graph replay, median us per call):
-
-| T tokens (prefill launches) | 576 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 |
+| T tokens (prefill launches; one call, graph replay, median us) | 576 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 |
 |---|---|---|---|---|---|---|---|
 | uniform | 229.9 | 233.1 | 284.0 | 377.3 | 635.7 | 1164.2 | 2256.9 |
 | skewed | 238.4 | 228.8 | 273.5 | 373.2 | 654.5 | 755.6 | 1998.1 |
@@ -58,8 +54,6 @@ one 8-wave workgroup per CU).
 
 ```bash
 python3 -m pytest tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8 -q
-python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_experts.py
-python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_dispatch.py
-python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py
-python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/sweep_prefill.py
+python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_experts.py   # sweep_dispatch.py: the tile table
+python3 benchmarks/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/benchmark_prefill.py   # sweep_prefill.py: PREFILL_CONFIG
 ```
