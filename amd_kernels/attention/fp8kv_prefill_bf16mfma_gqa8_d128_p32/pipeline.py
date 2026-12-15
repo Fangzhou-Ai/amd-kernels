@@ -314,6 +314,7 @@ class DualwaveSwpFp8Traits:
     RETURN_LSE: bool = False
     PAGE_SIZE: int = 32
     ROW_BYTES: int = 256
+    NEW_KV: bool = False
 
 
 def _make_dualwave_swp_fp8_traits(
@@ -333,6 +334,7 @@ def _make_dualwave_swp_fp8_traits(
     cross_seqlen=False,
     batch_interleave_group=1,
     return_lse=False,
+    new_kv=False,
 ):
     """Build gfx950 DUALWAVE_SWP fp8 compile-time layout traits.
 
@@ -479,6 +481,7 @@ def _make_dualwave_swp_fp8_traits(
         NEG_INF_F32_BITS=0xFF800000,
         BATCH_INTERLEAVE_GROUP=int(batch_interleave_group),
         RETURN_LSE=bool(return_lse),
+        NEW_KV=bool(new_kv),
     )
 
 
@@ -571,6 +574,9 @@ class DualwaveFp8KernelContext:
         page_stride=None,
         softmax_scale=None,
         lse_stride_h=None,
+        KNew=None,
+        VImg=None,
+        stride_kn=None,
     ):
         if isinstance(traits_or_ctx, DualwaveFp8KernelContext):
             self.__dict__.update(traits_or_ctx.__dict__)
@@ -595,6 +601,9 @@ class DualwaveFp8KernelContext:
         self.page_stride = page_stride
         self.softmax_scale = softmax_scale
         self.lse_stride_h = lse_stride_h
+        self.KNew = KNew
+        self.VImg = VImg
+        self.stride_kn = stride_kn
 
     def init_types_and_constants(self):
         traits = self.traits
@@ -677,6 +686,8 @@ class DualwaveFp8KernelContext:
         self.seqlen_q_v = self.q_tok_end - self.q_tok_base
         self.seqlen_kv_i32 = fx.Int32(self.seqlen_kv_v)
         self.delta_i32 = fx.Int32(self.seqlen_kv_i32 - fx.Int32(self.seqlen_q_v))
+        # cache rows at or past this position read zeros (with bf16 new K/V the cache serves the prefix only)
+        self.kv_limit_i32 = self.delta_i32 if const_expr(traits.NEW_KV) else self.seqlen_kv_i32
         self.q_gmem_elem_offset = (
             self.q_tok_base + self.q_start
         ) * self.stride_q_n_v + self.q_head_idx * traits.HEAD_DIM
@@ -765,6 +776,9 @@ class DualwaveFp8KernelContext:
         # K enters the MFMA as its raw e4m3 value (exact in bf16): k descale * softmax scale
         # multiplies the fp32 logits.
         self.c_logit_scale = c_sm_scale_log2e * _kd
+        self.kd_fp8 = _kd
+        # bf16 new K/V enter unscaled
+        self.c_logit_scale_new = c_sm_scale_log2e
 
     def init_tile_bounds(self):
         traits = self.traits
@@ -827,6 +841,51 @@ class DualwaveFp8KernelContext:
 
         self.split_t0 = split_t0
         self.split_t_end = split_t_end
+
+    def init_tile_bounds_new(self):
+        """Tile ranges with bf16 new K/V: the prefix tiles (cache positions 64 t, t < Tp) and the new-token tiles
+        (new-token indices 64 u, u < Tn: the causal block of this q-block), each rounded up to an even count, as
+        one index space c = t | Tp + u that split-K cuts into even, even-aligned ranges; every part of a split is
+        then a whole number of tile pairs and never runs into another split's tiles."""
+        traits = self.traits
+        bn = traits.BLOCK_N
+        prefix = self.delta_i32
+        tp = (prefix + (bn - 1)) // bn
+        tp = (tp + 1) // 2 * 2
+        n_q = fx.Int32(self.seqlen_q_v)
+        q_end = fx.Int32(self.q_start + traits.BLOCK_M)
+        q_end = (q_end < n_q).select(q_end, n_q)
+        tn = (q_end + (bn - 1)) // bn
+        tn = (tn + 1) // 2 * 2
+        total = tp + tn
+        # as in init_tile_bounds, a split starting within 4 tiles of the end (of at least 4) is empty: its tiles went
+        # to the previous split (the epilogue's store_empty_split reads the same bound)
+        total4 = (total < fx.Int32(4)).select(fx.Int32(4), total)
+        if const_expr(traits.SPLITK):
+            chunk = (total + (traits.NUM_KV_SPLITS - 1)) // traits.NUM_KV_SPLITS
+            chunk = (chunk + 1) // 2 * 2
+            chunk = (chunk < fx.Int32(6)).select(fx.Int32(6), chunk)
+            c0 = fx.Int32(self.split_idx) * chunk
+            c1 = c0 + chunk
+            c1 = (c1 < total).select(c1, total)
+            c1 = (total - c1 < fx.Int32(4)).select(total, c1)
+            empty = total4 < c0 + 4
+            c1 = empty.select(c0, c1)
+        else:
+            c0 = fx.Int32(0)
+            c1 = total
+        active = fx.Int32(self.q_start) < n_q
+        c1 = active.select(c1, c0)
+        self.max_num_tiles = fx.Index(total4)
+        self.split_t0 = fx.Index(c0)
+        self.split_nonempty = None
+        p1_end = (c1 < tp).select(c1, tp)
+        self.ph1_t0 = c0
+        self.ph1_t1 = (p1_end > c0).select(p1_end, c0)
+        u0 = (c0 > tp).select(c0, tp) - tp
+        u1 = c1 - tp
+        self.ph2_u0 = u0
+        self.ph2_u1 = (u1 > u0).select(u1, u0)
 
     def init_workspace_io(self):
         if const_expr(self.traits.SPLITK):

@@ -56,7 +56,7 @@ class DualwaveSplitKCombineContext:
         self.stride_o_n = stride_o_n
 
     def init_types_and_constants(self):
-        self.elem_dtype = fx.BFloat16  # fp8 in, bf16 out
+        self.elem_dtype = fx.Float16  # the partials' dtype
         self.fm_fast = fx.arith.FastMathFlags.fast
         self.c_zero_f = fx.Float32(0.0)
         self.c_zero_v4f32 = fx.full(4, 0.0, fx.Float32)
@@ -251,8 +251,7 @@ def dualwave_splitk_workspace_elems(
 ):
     """fp32 elements needed for the split-K workspace: O_partial + Mrow + Lrow.
 
-    O_partial is stored as kernel-native 16-bit (bf16/fp16), two columns per
-    fp32 slot; Mrow/Lrow stay fp32.
+    O_partial is stored as fp16, two columns per fp32 slot; Mrow/Lrow stay fp32.
     """
     rows = batch_size * num_kv_splits * num_heads * seq_len
     return rows * (head_dim // 2) + 2 * rows

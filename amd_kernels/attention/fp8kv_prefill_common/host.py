@@ -40,16 +40,37 @@ def fp8kv_prefill_shapes() -> frozenset[tuple[str, int, int, int]]:
 
 
 def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q, max_seqlen_kv, out, q_descale,
-                  k_descale, v_descale, softmax_scale):
+                  k_descale, v_descale, softmax_scale, *, k_new=None, v_new=None):
     """Causal attention of the packed new tokens ``q`` (bf16, or e4m3 with ``q_descale``; [T, H, d]) over their
-    sequences' paged caches (prefix and themselves, already inserted) into ``out`` (bf16 [T, H, d])."""
+    sequences' paged caches (prefix, and the new tokens themselves) into ``out`` (bf16 [T, H, d]).
+
+    ``k_new`` / ``v_new`` (bf16 [T, Hkv, d], packed like ``q``, any token stride): the new tokens' own K/V; the new
+    tokens then attend to these and only the prefix is read from the cache. Without them the new tokens' K/V are
+    read back from the cache (already inserted)."""
+    kw = {} if k_new is None else dict(k_new=k_new, v_new=v_new)
     return _ROUTES.package(_key(q, kv_cache)).fp8kv_prefill(
         q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q, max_seqlen_kv, out, q_descale, k_descale,
-        v_descale, softmax_scale)
+        v_descale, softmax_scale, **kw)
+
+
+def _new_kv_blocker(q, k_new, v_new):
+    if k_new is None and v_new is None:
+        return None
+    if k_new is None or v_new is None:
+        return f"{_OP}: k_new and v_new go together"
+    if q.dtype != torch.bfloat16:
+        return f"{_OP}: k_new / v_new with bf16 queries only"
+    for name, t in (("k_new", k_new), ("v_new", v_new)):
+        if (t.dtype != torch.bfloat16 or t.dim() != 3 or t.shape[0] != q.shape[0] or t.shape[1] != 1
+                or t.shape[2] != q.shape[2] or t.stride(2) != 1 or t.stride(0) < t.shape[2] or t.stride(0) % 8 or t.data_ptr() % 16):
+            return (f"{_OP}: {name} {tuple(t.shape)} {t.dtype} stride {t.stride()} (bf16 [T, 1, d], unit dim stride, "
+                    "16-byte aligned rows)")
+    return None
 
 
 def fp8kv_prefill_blocker(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q, max_seqlen_kv, out,
-                          q_descale=None, k_descale=None, v_descale=None, softmax_scale=None) -> str | None:
+                          q_descale=None, k_descale=None, v_descale=None, softmax_scale=None, *, k_new=None,
+                          v_new=None) -> str | None:
     """None when ``fp8kv_prefill`` serves this call, else why not (host metadata only)."""
     if not routes.available():
         return f"{_OP}: needs gfx950 with FlyDSL"
@@ -71,6 +92,7 @@ def fp8kv_prefill_blocker(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_
         None if cu_seqlens_q.dtype == _I32 and seq_lens.dtype == _I32 else f"{_OP}: int32 cu_seqlens_q / seq_lens",
         None if cu_seqlens_q.numel() == block_table.shape[0] + 1 == seq_lens.numel() + 1
         else f"{_OP}: {cu_seqlens_q.numel()} offsets for {block_table.shape[0]} block-table rows",
+        _new_kv_blocker(q, k_new, v_new),
     )
 
 

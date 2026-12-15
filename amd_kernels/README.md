@@ -165,7 +165,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
   entry, routed by (query dtype, head_dim, query heads per KV head, page size).
 - [`attention/fp8kv_prefill_bf16mfma_gqa8_d128_p32`](attention/fp8kv_prefill_bf16mfma_gqa8_d128_p32/README.md):
   causal prefill of bf16 queries over a paged e4m3 cache (prefix + new block in one launch, K/V dequantized once per
-  workgroup into bf16 LDS operand images, BF16 MFMA), 8 query heads per KV head, 32-token pages.
+  workgroup into bf16 LDS operand images, BF16 MFMA; the new block optionally from the new tokens' bf16 K/V), 8 query
+  heads per KV head, 32-token pages.
 - [`attention/fp8kv_prefill_gqa8_d128_p32`](attention/fp8kv_prefill_gqa8_d128_p32/README.md): causal prefill of e4m3
   queries over a paged e4m3 cache (prefix + new block in one launch, FP8 MFMA), 8 query heads per KV head, 32-token
   pages.

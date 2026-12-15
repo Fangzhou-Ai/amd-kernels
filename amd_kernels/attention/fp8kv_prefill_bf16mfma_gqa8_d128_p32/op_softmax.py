@@ -45,34 +45,36 @@ class DualwaveFp8SoftmaxHelper(DualwaveFp8KernelContext):
     def v_s_vec_to_lists(self, v_s):
         return _score_pair_to_lists(v_s)
 
-    def _causal_mask_inplace(self, v_s, tile_idx):
+    def _causal_mask_inplace(self, v_s, tile_idx, lim_lane):
+        """Mask the keys of tile ``tile_idx`` past this lane's last visible position ``lim_lane``."""
         traits = self.traits
         s_lo, s_hi = v_s
         kv_tile_start = tile_idx * traits.BLOCK_N
         kv_start_i32 = fx.Int32(kv_tile_start)
         lane_off_i32 = fx.Int32(self.lane_div_32) * 4
-        # q_row_i32 is set by init_q_row (called after helper construction), so read
-        # it from the live ctx.
-        rel_lo_i32 = fx.Int32(
-            self.ctx_ref.q_row_i32 + self.delta_i32 - kv_start_i32 - lane_off_i32
-        )
+        rel_lo_i32 = fx.Int32(fx.Int32(lim_lane) - kv_start_i32 - lane_off_i32)
         rel_hi_i32 = rel_lo_i32 - 32
         neg_inf_i32 = fx.Int32(traits.NEG_INF_F32_BITS)
         pair_thresholds = _causal_pair_thresholds(False)
         _apply_dualwave_causal_mask_pair(s_lo, rel_lo_i32, neg_inf_i32, pair_thresholds)
         _apply_dualwave_causal_mask_pair(s_hi, rel_hi_i32, neg_inf_i32, pair_thresholds)
 
-    def causal_mask_if_needed(self, v_s, tile):
-        """Causal-mask one 64-key tile under a scalar-uniform branch (taken only where the tile reaches past this
-        wave's first row)."""
+    def causal_mask_if_needed(self, v_s, tile, lims=None):
+        """Mask one 64-key tile under a scalar-uniform branch, taken only where the tile reaches past this wave's
+        first row's last visible key. ``lims``: (wave minimum, per-lane) last visible position in the tile's
+        position space (default: the causal position of the row in the cache)."""
         kv_end_pos = (fx.Int32(tile) + 1) * self.traits.BLOCK_N
+        if lims is None:
+            # q_row_i32 is set by init_q_row (after helper construction): read it from the live ctx
+            lims = (self.ctx_ref.q_start_pos_i32 + self.delta_i32, self.ctx_ref.q_row_i32 + self.delta_i32)
+        lim_min, lim_lane = lims
 
         @flyc.jit
         def _run(v_s, tile=tile, kv_end_pos=kv_end_pos):
             s_lo, s_hi = v_s
-            if self.ctx_ref.q_start_pos_i32 + self.delta_i32 < kv_end_pos:
+            if fx.Int32(lim_min) < kv_end_pos:
                 lo, hi = self.v_s_vec_to_lists(v_s)
-                self._causal_mask_inplace((lo, hi), tile)
+                self._causal_mask_inplace((lo, hi), tile, lim_lane)
                 s_lo, s_hi = _score_lists_to_vecs((lo, hi))
             return s_lo, s_hi
 
@@ -134,11 +136,16 @@ class DualwaveFp8SoftmaxHelper(DualwaveFp8KernelContext):
             out["p_ops"][j] = Vec.from_elements(words, fx.Int32).ir_value()
 
         def c_sum():
-            p = st["p"]
-            acc = [Vec.from_elements([p[2 * i], p[2 * i + 1]], fx.Float32) for i in range(16)]
-            while len(acc) > 1:
-                acc = [acc[i] + acc[i + 1] for i in range(0, len(acc), 2)]
-            out["l"] = fx.Float32(out["l"]) + (acc[0][0] + acc[0][1])
+            # the row sum of the bf16-rounded P that PV multiplies (v_dot2_f32_bf16 against (1, 1), fp32 sums): the
+            # rounding then cancels between numerator and denominator where a few keys dominate a row
+            ones = Vec.from_elements([fx.Int32(0x3F803F80)], fx.Int32).bitcast(fx.BFloat16).ir_value()
+            acc = [as_mlir_value(self.c_zero_f), as_mlir_value(self.c_zero_f)]
+            for j in range_constexpr(4):
+                words = Vec(out["p_ops"][j])
+                for t in range_constexpr(4):
+                    w = Vec.from_elements([words[t]], fx.Int32).bitcast(fx.BFloat16).ir_value()
+                    acc[t % 2] = rocdl.fdot2_f32_bf16_(T.f32, w, ones, acc[t % 2])
+            out["l"] = fx.Float32(out["l"]) + (fx.Float32(acc[0]) + fx.Float32(acc[1]))
 
         chunks = [c_max, c_m, lambda: c_sub(0), lambda: c_sub(1)]
         for q in range(8):

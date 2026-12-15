@@ -65,7 +65,7 @@ class KvStager(DualwaveFp8KernelContext):
     def _page_rsrc(self, page, tok0):
         traits = self.traits
         # rows past the sequence end read zeros; offsets stay inside the page, so only the low bound needs the clamp
-        rows = self.seqlen_kv_i32 - fx.Int32(tok0)
+        rows = self.kv_limit_i32 - fx.Int32(tok0)
         rows = (rows < fx.Int32(0)).select(fx.Int32(0), rows)
         nrec = fx.Int64(rows * fx.Int32(traits.ROW_BYTES))
         base = self.page_base(_uniform(page))
@@ -193,6 +193,54 @@ class KvStager(DualwaveFp8KernelContext):
     def store_k_pair(self, regs, tile_a):
         for c in self.k_chunks(regs, tile_a):
             c()
+
+    # ---- bf16 new-token K/V (new-token tiles): operand images straight from global by LDS DMA ----
+    def init_new_kv(self):
+        """Per-sequence descriptors of the new tokens' bf16 K rows and of their V images (``prepare`` pass); rows
+        and tiles past the sequence read zeros."""
+        bn = self.traits.BLOCK_N
+        stride_b = fx.Int32(self.stride_kn) * 2
+        n_q = fx.Int32(self.seqlen_q_v)
+        k_addr = fx.Int64(fx.ptrtoint(fx.get_iter(self.KNew))) + fx.Int64(fx.Int32(self.q_tok_base)) * fx.Int64(stride_b)
+        self.knew_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            _raw(k_addr), num_records_bytes=_raw(fx.Int64(n_q) * fx.Int64(stride_b)))
+        tile0 = fx.Int32(self.q_tok_base) // bn + fx.Int32(self.batch_idx)
+        v_addr = fx.Int64(fx.ptrtoint(fx.get_iter(self.VImg))) + fx.Int64(tile0) * IMG_TILE_BYTES
+        self.vimg_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            _raw(v_addr), num_records_bytes=_raw(fx.Int64((n_q + (bn - 1)) // bn) * IMG_TILE_BYTES))
+        self.knew_stride_b = stride_b
+        # this wave's K operands b0, b0 + 1 (b0 = 2 w): key 32 (b0 // 8) + lane % 32, dims
+        # 64 ((b0 // 4) % 2) + 32 (lane // 32) + 8 (b0 % 4) .. + 16 (two operands, contiguous)
+        lane = fx.Int32(self.lane)
+        b0 = fx.Int32(self.wave_id_uni) * self._opw()
+        dim = ((b0 // 4) % 2) * 64 + (lane // 32) * 32 + (b0 % 4) * 8
+        self.knew_lane_off = ((b0 // 8) * 32 + lane % 32) * stride_b + dim * 2
+        self.vimg_lane_off = b0 * 1024 + lane * 16
+
+    def _lds_ptr(self, addr):
+        return llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int32(addr))).result
+
+    def dma_new(self, tile_k, tile_v):
+        """DMA this wave's operands of the K image of new tile ``tile_k`` and the V image of new tile ``tile_v``
+        (either None) into their slots (all offsets in voffset: an LDS DMA's immediate offset moves the LDS address
+        too)."""
+        opw = self._opw()
+        b0 = fx.Int32(self.wave_id_uni) * opw
+        bn = self.traits.BLOCK_N
+        if tile_k is not None:
+            off = self.knew_lane_off + fx.Int32(tile_k) * bn * self.knew_stride_b
+            dst = fx.Int32(self.lds_kimg_base) + self._slot(tile_k) * IMG_TILE_BYTES + b0 * 1024
+            for h in range_constexpr(opw):
+                rocdl.raw_ptr_buffer_load_lds(
+                    self.knew_rsrc, self._lds_ptr(dst + h * 1024), fx.Int32(16), fx.Int32(off + 16 * h), fx.Int32(0),
+                    fx.Int32(0), aux=0)
+        if tile_v is not None:
+            off = self.vimg_lane_off + fx.Int32(tile_v) * IMG_TILE_BYTES
+            dst = fx.Int32(self.lds_vimg_base) + self._slot(tile_v) * IMG_TILE_BYTES + b0 * 1024
+            for h in range_constexpr(opw):
+                rocdl.raw_ptr_buffer_load_lds(
+                    self.vimg_rsrc, self._lds_ptr(dst + h * 1024), fx.Int32(16), fx.Int32(off + 1024 * h), fx.Int32(0),
+                    fx.Int32(0), aux=0)
 
     # ---- operand reads ----
     def k_base(self, tile):
