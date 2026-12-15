@@ -46,13 +46,14 @@ def test_matches_reference_and_repeats(experts, n, dist):
     got = check(experts, xc, xs, ids, wt)
     assert torch.equal(got, mxfp4_experts(xc, xs, w, wt, ids, ns, EPS))
     # the fused launch (GEMM1, GEMM2 and combine) equals the separate launches bit for bit and leaves its counters at 0;
-    # above PREFILL_ABOVE the prefill launches sum each row's squares in another order
+    # the split combine (up to COMBINE_SPLIT_TOKENS) and the prefill launches (above PREFILL_ABOVE) sum each row's
+    # squares in another order
     slots = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS, return_slots=True)
     combined = host.combine_slots(slots, ids, wt, ns, EPS)
-    if n <= host.PREFILL_ABOVE:
+    if host.COMBINE_SPLIT_TOKENS < n <= host.PREFILL_ABOVE:
         assert torch.equal(got, combined)
     else:
-        assert cosine(got, combined) >= 0.999999
+        assert torch.equal(got, combined) or cosine(got, combined) >= 0.999999
     assert not host.ready_counters(xc.device).any()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

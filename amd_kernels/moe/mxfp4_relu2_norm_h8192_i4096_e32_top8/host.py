@@ -11,8 +11,8 @@ from amd_kernels.common.tensor_shim import _run_compiled
 from amd_kernels.warm_up import entry
 
 from . import prefill
-from .kernel import (E, H, I, NE_MAX, READY_STRIDE, TOPK, compile_combine, compile_experts, compile_gemm1,
-                     compile_gemm2, compile_sort, max_blocks)
+from .kernel import (COMBINE_SPLIT_TOKENS, E, H, I, NE_MAX, READY_STRIDE, TOPK, compile_combine,
+                     compile_experts, compile_gemm1, compile_gemm2, compile_sort, max_blocks)
 
 MAX_TOKENS = 1024
 # Calls above ``PREFILL_ABOVE`` tokens (up to ``MAX_CALL_TOKENS``) take the launches of ``prefill`` (fused launch at 448
@@ -202,12 +202,14 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
     dev = x.device
     q = torch.empty(rows * I, dtype=torch.uint8, device=dev)
     s = torch.empty(rows * (I // 32), dtype=torch.uint8, device=dev)
-    slots = torch.empty(n * TOPK * H, dtype=torch.bfloat16, device=dev)
+    split = n <= COMBINE_SPLIT_TOKENS
+    ssq = (H // tn) * 2 if split else 0  # bf16 elements of GEMM2's fp32 square sums per slot row
+    slots = torch.empty(n * TOPK * (H + ssq), dtype=torch.bfloat16, device=dev)
     if out is None:
         out = torch.empty((n, H), dtype=torch.bfloat16, device=dev)
     assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
     exe = compile_experts(bm=bm, kw=kw, pf1=pf1, ni=ni, nb1=nb1, tn2=tn, pf2=pf2, nb2=nb2, hot=bool(hot & 1),
-                          nwv=nwv, cw=cw, ne=ne, hot1=bool(hot & 2))
+                          nwv=nwv, cw=cw, ne=ne, hot1=bool(hot & 2), split=split)
     _run_compiled(exe, xq.view(-1), xs.view(-1), w.w1.view(-1), w.w1_scale.view(-1), q, s, w.w2.view(-1),
                   w.w2_scale.view(-1), slots, out.view(-1), topk_ids.contiguous().int().view(-1),
                   topk_weights.contiguous().float().view(-1), norm_scale.view(-1), ids, wts, eids, nv,
