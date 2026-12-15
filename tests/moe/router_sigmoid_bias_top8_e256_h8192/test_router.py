@@ -5,7 +5,7 @@ rows, prefill micro-batches), repeated calls and CUDA-graph replay."""
 import pytest
 import torch
 
-from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192 import (DECODE_MAX, make_routing, quantize_mxfp8,
+from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192 import (make_routing, quantize_mxfp8,
                                                                   router_reference, router_sigmoid_bias_top8_e256_h8192,
                                                                   shuffle_weight, sort_reference, sort_routes)
 from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192.reference import sigmoid_reference, top8_margin, unshuffle_weight
@@ -38,7 +38,6 @@ def make_x(n, seed):
 
 
 def check(r, x, w, bias, eoff):
-    n = x.shape[0]
     rw, ri, lg = router_reference(x, w, bias, SCALE)
     choice = sigmoid_reference(lg) + bias
     # slot k holds the k-th choice up to the logit error; the set changes only across a near-tie at the 8th / 9th

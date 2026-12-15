@@ -6,12 +6,10 @@ graph padding rows), sliding (RoPE, bf16 cache) and global (no RoPE, e4m3 cache)
 skipped slots; cache bytes outside the written slots; graph replay with poisoned outputs; determinism; nothing
 compiles after the warm-up."""
 
-import math
 
 import pytest
 import torch
 from amd_kernels.attention.bf16_qkv_norm_rope_insert_n1280_k8192_d128 import (
-    MAX_ROWS,
     pack_weight,
     qkv_norm_rope_insert,
     qkv_norm_rope_insert_reference,

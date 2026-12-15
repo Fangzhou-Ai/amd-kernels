@@ -11,7 +11,7 @@ from amd_kernels.common.tensor_shim import _run_compiled
 from amd_kernels.warm_up import entry
 
 from . import kernel as _kernel
-from .reference import V, VS, WORLD
+from .reference import V, VS
 
 MAX_REQS = _kernel.MAX_REQS
 SMAX = _kernel.SMAX

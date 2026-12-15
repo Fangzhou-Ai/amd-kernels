@@ -6,7 +6,7 @@ rejection_sample, synthetic) vs the new path (gemm/bf16_n32768_k8192 shuf -> sam
 (two launches, two 8-rank hand-offs)). Same inputs; tokens compared. GPU time per step = 20 enqueued eager steps / 20
 (the host runs ahead), median of 7 rounds, max over ranks; the new path also as a 20-step CUDA graph.
 Weights rotated over 2 copies (> MALL)."""
-import os, sys, statistics, types
+import os, statistics, types
 os.environ.setdefault("VLLM_ROCM_USE_AITER", "1")
 import torch
 import torch.distributed as dist

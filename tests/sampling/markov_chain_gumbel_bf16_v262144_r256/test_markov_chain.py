@@ -9,10 +9,6 @@ the register tile and the streamed tile of a workgroup and across workgroups; in
 determinism; graph replay with new inputs; nothing compiles after the warm-up. With vLLM installed, the Gumbel draws are compared with its Triton
 ``gumbel_sample`` bit for bit."""
 
-import json
-import os
-import subprocess
-import sys
 
 import pytest
 import torch

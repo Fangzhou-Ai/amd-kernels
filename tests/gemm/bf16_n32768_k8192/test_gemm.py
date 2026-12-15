@@ -5,7 +5,7 @@ rows, both weight layouts, row bits independent of M and of the tile variant, CU
 import pytest
 import torch
 
-from amd_kernels.gemm.bf16_n32768_k8192 import (bf16_gemm_n32768_k8192, shuffle_weight, tile_config, unshuffle_weight,
+from amd_kernels.gemm.bf16_n32768_k8192 import (bf16_gemm_n32768_k8192, shuffle_weight, unshuffle_weight,
                                                 warmup_bf16_gemm_n32768_k8192)
 from amd_kernels.gemm.bf16_n32768_k8192.reference import K, N, bf16_gemm_n32768_k8192_reference
 

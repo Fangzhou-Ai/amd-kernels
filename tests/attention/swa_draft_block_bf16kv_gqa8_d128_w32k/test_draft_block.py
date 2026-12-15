@@ -9,7 +9,6 @@ import torch
 from amd_kernels.attention.swa_draft_block_bf16kv_gqa8_d128_w32k import (
     check_close,
     decode_reference,
-    host,
     swa_draft_block_bf16kv,
     warmup_swa_draft_block_bf16kv,
 )
