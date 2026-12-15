@@ -103,10 +103,12 @@ def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q
 def warm_up(device) -> None:
     """Compile every variant (split counts, with and without bf16 new K/V) with one call each."""
     dev = torch.device(device)
-    kv = torch.zeros(8, 1, PAGE, 2 * D, dtype=torch.uint8, device=dev)
-    bt = torch.zeros(1, 8, dtype=torch.int32, device=dev)
-    one = torch.ones(1, dtype=torch.float32, device=dev)
     lq = 512
+    # One block-table entry per page of the whole sequence (the k_new=None calls read all lq tokens from the cache);
+    # a short table made those calls read past it (garbage page ids once the allocator recycles memory).
+    kv = torch.zeros(lq // PAGE, 1, PAGE, 2 * D, dtype=torch.uint8, device=dev)
+    bt = torch.arange(lq // PAGE, dtype=torch.int32, device=dev).view(1, -1)
+    one = torch.ones(1, dtype=torch.float32, device=dev)
     q = torch.zeros(lq, H, D, dtype=torch.bfloat16, device=dev)
     kn = torch.zeros(lq, 1, D, dtype=torch.bfloat16, device=dev)
     cu = torch.tensor([0, lq], dtype=torch.int32, device=dev)
