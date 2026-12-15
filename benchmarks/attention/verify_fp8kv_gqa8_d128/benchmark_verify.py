@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""``verify_fp8kv`` against the path ROCM_AITER_FA serves Ergo's global layers today (AITER ``unified_attention`` with
-fp8 K / V descales: head size 128 rules out ``rocm_gqa_verify``), CUDA-graph replay, us per call.
+"""``verify_fp8kv`` against the path vLLM serves today for Ergo's global layers (paged attention over the e4m3 cache
+with fp8 K / V descales), CUDA-graph replay, us per call.
 
 KV cold: a 6 GiB e4m3 pool in vLLM's layout (128-token pages viewed as 32-token kernel blocks, 128 K then 128 V bytes
 per token), random pages, and enough distinct batches per graph (each its own pages, queries and outputs) to stream
