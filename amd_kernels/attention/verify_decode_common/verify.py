@@ -30,10 +30,11 @@ def verify_fp8kv_shapes() -> frozenset[tuple[int, int]]:
 def verify_fp8kv(q, kv_cache, block_table, seq_lens, query_len, sm_scale, k_scale, v_scale, output):
     """Causal attention of every request's ``query_len`` last positions (rows ``r * query_len ..``) over its whole
     sequence into ``output`` (bf16 like ``q``); requests with ``seq_len < query_len`` (graph padding) write
-    nothing."""
-    _ROUTES.host(_key(q, kv_cache)).verify_fp8kv(
+    nothing. Returns ``output``."""
+    _ROUTES.package(_key(q, kv_cache)).verify_fp8kv(
         q, kv_cache, block_table, seq_lens, query_len, sm_scale, k_scale, v_scale, output
     )
+    return output
 
 
 def verify_fp8kv_blocker(q, kv_cache, block_table, seq_lens, query_len, sm_scale, k_scale, v_scale,
