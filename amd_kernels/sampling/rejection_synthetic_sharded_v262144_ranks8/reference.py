@@ -32,14 +32,80 @@ exact: the kernel's Philox draw is bit-exact), and tests compare tokens where it
 import numpy as np
 import torch
 
-from amd_kernels.sampling.rejection_standard_v129280_s5.reference import (
-    _argmax_lowest, _log1p_neg_stable, _top_gap, gumbel_noise, philox_uniform,
-)
-
 V = 262144
 WORLD = 8
 VS = V // WORLD
+U_MIN = 4.6566127342e-10
+_M32 = 0xFFFFFFFF
 _M64 = (1 << 64) - 1
+
+
+def philox_uniform(seed: int, pos: int) -> float:
+    """Triton's ``tl.rand(seed, pos)`` as an fp32 value, clamped to the smallest positive output."""
+    k0, k1 = seed & _M32, (seed >> 32) & _M32
+    c0, c1, c2, c3 = pos & _M32, (pos >> 32) & _M32, 0, 0
+    for _ in range(10):
+        a, b = c0, c2
+        c0 = (((0xCD9E8D57 * b) >> 32) ^ c1 ^ k0) & _M32
+        c2 = (((0xD2511F53 * a) >> 32) ^ c3 ^ k1) & _M32
+        c1 = (0xCD9E8D57 * b) & _M32
+        c3 = (0xD2511F53 * a) & _M32
+        k0 = (k0 + 0x9E3779B9) & _M32
+        k1 = (k1 + 0xBB67AE85) & _M32
+    x = c0 - (1 << 32) if c0 >= (1 << 31) else c0
+    x = -x - 1 if x < 0 else x
+    return max(float(np.float32(x) * np.float32(U_MIN)), U_MIN)
+
+
+def _rotl(x, s):
+    return ((x << s) | (x >> (32 - s))) & _M32
+
+
+def _mix(h, key):
+    key = (key * 0xCC9E2D51) & _M32
+    key = _rotl(key, 15)
+    key = (key * 0x1B873593) & _M32
+    return (_rotl(h ^ key, 13) * 5 + 0xE6546B64) & _M32
+
+
+def gumbel_noise(seed: int, pos: int, cols: torch.Tensor) -> torch.Tensor:
+    """fp64 ``-log(-log1p_neg_stable(u))`` of the fp32 murmur3 uniform of (seed, pos, column)."""
+    h = _mix(_mix(_mix(0, seed & _M32), (seed >> 32) & _M32), pos & _M32)
+    c = cols.to(torch.int64)
+    key = (c * 0xCC9E2D51) & _M32
+    key = ((key << 15) | (key >> 17)) & _M32
+    key = (key * 0x1B873593) & _M32
+    x = torch.full_like(c, h) ^ key
+    x = ((x << 13) | (x >> 19)) & _M32
+    x = ((x * 5 + 0xE6546B64) & _M32) ^ 16
+    x = x ^ (x >> 16)
+    x = (x * 0x85EBCA6B) & _M32
+    x = x ^ (x >> 13)
+    x = (x * 0xC2B2AE35) & _M32
+    r = x ^ (x >> 16)
+    u = ((r >> 16).double() * 2.0**-16 + ((r & 0xFFFF).double() + 0.5) * 2.0**-32).float().double()
+    p = torch.full_like(u, 1.0 / 8.0)
+    for k in (7, 6, 5, 4, 3, 2, 1):
+        p = 1.0 / k + u * p
+    l1 = torch.where(u < 0.25, -u * p, torch.log(torch.clamp(1.0 - u, min=5.960464477539063e-08)))
+    return -torch.log(-l1)
+
+
+def _log1p_neg_stable(v: torch.Tensor) -> torch.Tensor:
+    p = torch.full_like(v, 1.0 / 8.0)
+    for k in (7, 6, 5, 4, 3, 2, 1):
+        p = 1.0 / k + v * p
+    return torch.where(v < 0.25, -v * p, torch.log(torch.clamp(1.0 - v, min=5.960464477539063e-08)))
+
+
+def _argmax_lowest(x: torch.Tensor) -> int:
+    """The lowest index of the maximum (torch.argmax does not promise it)."""
+    return int((x == x.max()).nonzero()[0])
+
+
+def _top_gap(x: torch.Tensor) -> float:
+    t = x.topk(2).values
+    return float(t[0] - t[1])
 
 
 def rejection_sample_sharded_reference(logits, draft_logits, draft_sampled, pos, cu_num_logits, idx_mapping,

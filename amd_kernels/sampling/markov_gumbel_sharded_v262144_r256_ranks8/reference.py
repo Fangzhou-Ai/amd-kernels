@@ -20,8 +20,6 @@ the noised values exceeds 0.1 (two bf16 ulps of a logit of magnitude 8).
 
 import torch
 
-from amd_kernels.sampling.markov_gumbel_fused_v163840_r512.reference import noise_approx
-
 V, RANK, WORLD = 262144, 256, 8
 VS = V // WORLD
 M32 = 0xFFFFFFFF
@@ -54,6 +52,18 @@ def uniform_reference(seed: int, step: int, pos: int, cols: torch.Tensor) -> tor
     c = cols.to(torch.int64)
     r = _fmix(_mix(torch.full_like(c, h), c) ^ 16)
     return ((r >> 16).to(torch.float64) * 2.0**-16 + ((r & 0xFFFF).to(torch.float64) + 0.5) * 2.0**-32).float()
+
+
+def noise_approx(u: torch.Tensor) -> torch.Tensor:
+    """-log(-log1p_neg_stable(u)) in fp64 from the fp32 u."""
+    u = u.to(torch.float64)
+    p = torch.full_like(u, 1.0 / 8.0)
+    for k in (7, 6, 5, 4, 3, 2, 1):
+        p = 1.0 / k + u * p
+    series = -u * p
+    direct = torch.log(torch.clamp(1.0 - u, min=5.960464477539063e-08))
+    l1 = torch.where(u < 0.25, series, direct)
+    return (-torch.log(-l1)).to(torch.float32)
 
 
 def step_reference(base_s, w1, w2, prev, temp, seed, step, pos):
