@@ -21,7 +21,7 @@ bit for bit, normed within one bf16 ulp of the fp32 torch evaluation, determinis
 ## Performance
 
 8 MI355X, graph replay over distinct id batches, MAX over ranks, median of 5 alternated rounds, us per call
-(`benchmark_embed.py`). Stock: Inductor masked lookup in the rank's fp32 shard, all-reduce of the fp32 rows (AITER
+(`benchmark_embed.py`). Stock: Inductor masked lookup in the rank's fp32 shard, all-reduce of the fp32 rows (vLLM's
 custom all-reduce up to 16 MiB, else RCCL), compiled fp32 RMSNorm to bf16.
 
 | rows | 7 | 72 | 288 | 2048 | 16384 |

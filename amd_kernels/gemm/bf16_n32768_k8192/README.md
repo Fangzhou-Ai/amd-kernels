@@ -21,7 +21,7 @@ Caller: `sampling/rejection_synthetic_sharded_v262144_ranks8` reads the local sh
 
 ## Performance
 One MI355X, graph replay of 20 calls on 20 activation sets over 2 weight copies (1.07 GB > MALL: HBM every call),
-7 alternated rounds, median us. vLLM = `rocm_unquantized_gemm_impl` on the row-major shard (VLLM_ROCM_USE_AITER=1).
+7 alternated rounds, median us. vLLM = vLLM's unquantized GEMM on the row-major shard.
 Floor = 537 MB at the measured 6.94 TB/s pure read stream = 77.4 us.
 
 | M | 7 | 14 | 28 | 56 | 72 | 96 | 112 | 144 | 160 | 192 | 224 | 256 | 288 |

@@ -22,7 +22,7 @@ request it touches) and `combine.py` (a request's partials merged in workgroup o
 ## Performance
 
 MI355X, CUDA-graph replay (50 replays, median), KV cold (>= 1.5 GiB of distinct pages per replay), us per call.
-Baseline: what ROCM_AITER_FA runs today for this layer (AITER `unified_attention`, fp8 descales).
+Baseline: the path vLLM serves today for this layer (paged attention over the e4m3 cache with fp8 descales).
 `benchmarks/attention/verify_fp8kv_gqa8_d128/benchmark_verify.py`.
 
 | contexts | ql | requests -> baseline / new us |

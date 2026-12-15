@@ -15,8 +15,9 @@ _HOST = "amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.host"
 _ROUTES = Routes("allreduce_residual_norm", {(8192, 4): _HOST, (8192, 8): _HOST}, _NAMES)
 _COMM = Routes("ergo_boundary_comm", _ROUTES.hosts, _NAMES)
 _OP = _ROUTES.op
-# (world, with the shared expert's partial): measured on MI355X against AITER's custom all-reduce of each partial (RCCL
-# from 64 MiB a partial) and the Triton boundary (the package README)
+# (world, with the shared expert's partial): measured on MI355X against vLLM's custom all-reduce of each partial (RCCL
+# from 64 MiB a partial) and the Triton boundary, op against op (the package README, which also gives the narrower
+# in-model spans)
 _ROWS = {
     (8, True): Rows((1, 16384)),
     (8, False): Rows((4, 144), (2048, 16384)),

@@ -90,7 +90,7 @@ def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q
 def warm_up(device) -> None:
     """Compile every variant (split counts x rescale thresholds) with one call each."""
     dev = torch.device(device)
-    # One block-table entry per page of the 512-token warm-up sequence (a short table made the calls read past it).
+    # One block-table entry per page of the 512-token warm-up sequence: the calls read every page of it.
     kv = torch.zeros(512 // PAGE, 1, PAGE, 2 * D, dtype=torch.uint8, device=dev)
     bt = torch.arange(512 // PAGE, dtype=torch.int32, device=dev).view(1, -1)
     one = torch.ones(1, dtype=torch.float32, device=dev)

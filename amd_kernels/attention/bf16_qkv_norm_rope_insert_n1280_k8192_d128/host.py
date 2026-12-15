@@ -8,12 +8,13 @@ import torch
 
 from amd_kernels.warm_up import entry
 
-from .kernel import DUMMY_OFF, N, K, D, compile_qkv_norm_rope_insert, counter_words, slab_floats
+from .kernel import DUMMY_OFF, N, K, compile_qkv_norm_rope_insert, counter_words, slab_floats
 from .norm_rope_insert import compile_norm_rope_insert
 
 MAX_ROWS = 512
 # rows (upper bound) -> (mt, wn, wk, ng, s, depth, ring), graph-replay sweep (cold weights) at 7 / 14 / 28 / 56 / 72 /
-# 112 / 144 / 192 / 224 / 288 rows (kernels/attn-proj sweep_fused.py)
+# 112 / 144 / 192 / 224 / 288 rows (each tier times with
+# benchmarks/attention/bf16_qkv_norm_rope_insert_n1280_k8192_d128)
 CONFIGS = [
     (8, (1, 2, 4, 1, 4, 4, 3)),
     (16, (1, 1, 4, 2, 4, 8, 6)),

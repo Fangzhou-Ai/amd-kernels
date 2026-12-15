@@ -44,7 +44,7 @@ def unshuffle_weight(ws: torch.Tensor) -> torch.Tensor:
 
 def tile_config(m: int) -> tuple:
     """(16-row fragments per wave, M split, vocabulary tiles, ring, N split, M tiles) for m rows: 8 waves, two M
-    halves, one M tile (kernels/lmhead-sampling/bench/gemm_sweep.py: within 2 % of the best variant at every served
+    halves, one M tile (graph-replay sweep of the variants on MI355X: within 2 % of the best one at every served
     row count)."""
     mt = (m + 31) // 32
     return mt, 2, 256, min(3, ring_depth(256, mt, 2)), 4, 1

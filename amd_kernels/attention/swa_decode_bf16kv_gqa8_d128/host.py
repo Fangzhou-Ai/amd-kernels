@@ -40,7 +40,7 @@ def _buffers(device):
 
 def plan(num_reqs: int) -> tuple[int, int, int]:
     """(splits, column tiles per workgroup, waves) of a launch: graph-timed on MI355X, 7 and 9 rows, window 512,
-    1..32 requests (kernels/attn-swa/logs/bench_verify_sweep{,2,3,4}.log)."""
+    1..32 requests (benchmarks/attention/swa_decode_bf16kv_gqa8_d128/benchmark_decode.py times each plan)."""
     if num_reqs <= 12:
         return 3, 1, 3
     if num_reqs <= 20:

@@ -104,8 +104,7 @@ def warm_up(device) -> None:
     """Compile every variant (split counts, with and without bf16 new K/V) with one call each."""
     dev = torch.device(device)
     lq = 512
-    # One block-table entry per page of the whole sequence (the k_new=None calls read all lq tokens from the cache);
-    # a short table made those calls read past it (garbage page ids once the allocator recycles memory).
+    # One block-table entry per page of the whole sequence: the k_new=None calls read all lq tokens from the cache.
     kv = torch.zeros(lq // PAGE, 1, PAGE, 2 * D, dtype=torch.uint8, device=dev)
     bt = torch.arange(lq // PAGE, dtype=torch.int32, device=dev).view(1, -1)
     one = torch.ones(1, dtype=torch.float32, device=dev)

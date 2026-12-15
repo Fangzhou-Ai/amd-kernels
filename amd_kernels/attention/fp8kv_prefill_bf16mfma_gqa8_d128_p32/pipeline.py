@@ -11,7 +11,6 @@
 
 from dataclasses import dataclass
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import fly, llvm

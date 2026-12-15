@@ -30,7 +30,7 @@ combined).
 ## Performance
 
 8 x MI355X, graph replay of 17-100 distinct input sets (decode) or eager event timing (prefill), MAX over ranks, median
-of 5 (3) alternated rounds, us per call. Stock: AITER's custom all-reduce of each partial (RCCL `all_reduce` from 64 MiB
+of 5 (3) alternated rounds, us per call. Stock: vLLM's custom all-reduce of each partial (RCCL `all_reduce` from 64 MiB
 a partial, as vLLM picks), then vLLM's Triton `ergo_residual_norm`.
 
 | M | 1 | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 224 | 288 | 512 | 2048 | 8192 | 16384 |
@@ -42,7 +42,10 @@ a partial, as vLLM picks), then vLLM's Triton `ergo_residual_norm`.
 
 With the shared expert the fused call wins at every measured row count (1.27-1.52x from 7 to 288 rows, 1.41x at 16K).
 A single input wins from 4 to 144 rows and on prefill chunks from 2048 rows; at 1-2 and 224-1024 rows the custom
-all-reduce's exchange plus the separate boundary is as fast or faster.
+all-reduce's exchange plus the separate boundary is as fast or faster. In the model the spans are narrower: branch
+only is 0.91-0.97x from 144 to 2048 rows (vLLM serves it at 4-112 and >= 4096 rows), and against a stock path that
+overlaps the shared all-reduce with the routed experts the post-MoE call is slower from 2048 rows (370 / 2206 us
+against 301 / 1782 at 2K / 16K).
 
 Four ranks (7 / 72 / 144 / 288 rows): with the shared expert 16.9 / 38.4 / 61.2 / 111.0 stock against 11.2 / 26.0 /
 49.7 / 88.2 fused; branch only 9.9 / 21.1 / 32.8 / 58.7 against 8.2 / 19.9 / 35.5 / 59.3.

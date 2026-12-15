@@ -12,7 +12,7 @@ MAX_ROWS = 288
 
 # inter -> (rows up to, row tiles of 16, up (mb, g, s, w, depth), down (mb, g, s, w, depth)): row blocks, weight groups
 # of 16 columns per workgroup, K split across workgroups, waves (K split inside the workgroup), K steps in flight;
-# measured per phase by graph-replay sweeps over cold weights (kernels/shared-dense-ffn/bench/sweep3.py)
+# measured per phase by graph-replay sweeps over cold weights (benchmarks/decoder/bf16_relu2_mlp_h8192 times each tier)
 TIERS = {
     1024: (
         (16, 1, (1, 2, 8, 4, 8), (1, 2, 1, 4, 4)),

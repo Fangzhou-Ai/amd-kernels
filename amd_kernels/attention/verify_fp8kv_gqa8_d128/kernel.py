@@ -38,7 +38,7 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from . import CH, MAX_QL, MAX_REQS
+from . import CH, MAX_QL
 
 D = 128
 HG = 8  # query heads per KV head

@@ -19,7 +19,7 @@ cross-workgroup hand-off; `norm_rope_insert.py` is the tail alone on a bf16 qkv 
 
 ## Performance
 One MI355X, graph replay over 39 cold weight copies (> 800 MB, HBM every call), min us per call. Chain = vLLM today:
-`rocm_unquantized_gemm_impl` (AITER on) + `fused_qk_norm_rope` + `reshape_and_cache_flash`.
+vLLM's unquantized GEMM + `fused_qk_norm_rope` + `reshape_and_cache_flash`.
 
 | M | 7 | 14 | 28 | 56 | 72 | 112 | 144 | 192 | 224 | 288 |
 |---|---|---|---|---|---|---|---|---|---|---|

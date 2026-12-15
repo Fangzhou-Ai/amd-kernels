@@ -9,12 +9,11 @@
 
 """LDS data movement: Q load, K/V global->LDS, LDS->VGPR."""
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from amd_kernels.common import buffer_ops
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.utils.arith import _to_raw as _raw
 from flydsl.expr.typing import Vector as Vec
@@ -22,8 +21,6 @@ from flydsl.expr.typing import Vector as Vec
 from .pipeline import (
     DualwaveFp8KernelContext,
     _ds_read_tr8_b64_imm,
-    _global_llvm_ptr,
-    _lds_llvm_ptr,
 )
 
 

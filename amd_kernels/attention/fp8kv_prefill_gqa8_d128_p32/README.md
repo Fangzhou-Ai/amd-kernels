@@ -20,8 +20,8 @@ relative L2 <= 0.03; two runs equal bit for bit).
 ## Performance
 
 MI355X, one global layer (8 query heads, 1 KV head), cold pages (rotated over > 256 MB), graph replay, us. Served:
-vLLM ROCM_AITER_FA `extend_forward` (CK causal bf16 over the new tokens + per-32K-chunk gather/dequantize + asm fmha
-+ merge). Ours includes the bf16 -> e4m3 query quantization.
+the path vLLM serves today for this layer (causal bf16 attention over the new tokens + per-32K-chunk
+gather/dequantize + attention over the cache + merge). Ours includes the bf16 -> e4m3 query quantization.
 
 | new tokens : prefix | 2K:0 | 2K:32K | 2K:140K | 2K:300K | 4K:140K | 8K:140K | 16K:0 | 16K:32K | 16K:140K | 16K:300K |
 |---|---|---|---|---|---|---|---|---|---|---|

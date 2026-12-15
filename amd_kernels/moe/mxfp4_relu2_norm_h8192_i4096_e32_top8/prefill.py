@@ -18,8 +18,6 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -27,7 +25,7 @@ from flydsl.expr.typing import Vector as Vec
 from amd_kernels.common import buffer_ops
 from amd_kernels.warm_up import launcher
 
-from .kernel import (E, H, I, NE_MAX, THREADS, TOPK, _gemm1_tile, _gemm2_tile, _lds_atomic_add_i32, _lds_ptr, _quant_tile, _raw,
+from .kernel import (E, H, I, NE_MAX, THREADS, TOPK, _gemm1_tile, _gemm2_tile, _lds_atomic_add_i32, _quant_tile, _raw,
                      _tensor_addr, _wave_incl_scan)
 
 CHUNK = 128  # tokens per routing workgroup

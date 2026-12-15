@@ -12,7 +12,7 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .kernel import D, HG, NC, NDT, _as_f32, _bits, _exp2, _maxf_nn, _pk_bf16, _work_map, part_floats, tiles
+from .kernel import D, HG, NC, NDT, _as_f32, _exp2, _maxf_nn, _pk_bf16, _work_map, part_floats, tiles
 
 CW = 4  # waves per workgroup
 LOADS = 16  # 16-byte slot loads in flight per lane

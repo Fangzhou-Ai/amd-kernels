@@ -18,7 +18,7 @@ from amd_kernels.gemm.bf16_n32768_k8192 import bf16_gemm_n32768_k8192, shuffle_w
 from amd_kernels.gemm.bf16_n32768_k8192.reference import K, N
 
 CALLS = 20
-READ_CEILING = 6.94e12  # measured pure read stream of 537 MB (kernels/lmhead-sampling/bench/readstream.py)
+READ_CEILING = 6.94e12  # measured on MI355X: a pure streaming read of the 537 MB the GEMM reads
 
 
 def capture(calls):
