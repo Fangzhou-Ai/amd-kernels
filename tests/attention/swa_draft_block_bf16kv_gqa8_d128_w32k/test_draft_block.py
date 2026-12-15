@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""swa_draft_block_bf16kv against its reference (contract), determinism, CUDA graph replay, no compile after warm-up, and
-vLLM's Triton unified attention (the served path) when vLLM is importable."""
+"""swa_draft_block_bf16kv against its reference (contract), determinism, CUDA graph replay, no compile after warm-up,
+and vLLM's Triton unified attention (the served path) when vLLM is importable."""
 
 import flydsl.compiler as flyc
 import pytest
 import torch
+
 from amd_kernels.attention.swa_draft_block_bf16kv_gqa8_d128_w32k import (
     check_close,
     decode_reference,
@@ -64,7 +65,7 @@ def test_contract(ql, seqs):
             assert (out[r * ql:(r + 1) * ql] == 0).all()
 
 
-@pytest.mark.parametrize("splits", [1, 2, 8, 32])
+@pytest.mark.parametrize("splits", [None, 1, 2, 8, 32])
 @torch.inference_mode()
 def test_splits_and_noncausal(splits):
     require_gfx950()
@@ -75,10 +76,23 @@ def test_splits_and_noncausal(splits):
         check_close(out, decode_reference(q, kv, bt, sl, 6, SCALE, W, causal), 6)
 
 
+@pytest.mark.parametrize("seqs", [[150000], [150000 + 37 * i for i in range(6)], [150000 + 37 * i for i in range(16)]])
 @torch.inference_mode()
-def test_deterministic_and_graph_replay():
+def test_values_beyond_fp16(seqs):
+    """V far beyond the fp16 range: the split partials must keep it (fp32)."""
     require_gfx950()
-    ql, seqs = 6, [150000 + 11 * i for i in range(8)]
+    q, kv, bt, sl = make_batch(seqs, 6, seed=11)
+    kv[..., 128:] *= 3e4
+    out = run(q, kv, bt, sl, 6)
+    assert torch.isfinite(out.float()).all()
+    check_close(out, decode_reference(q, kv, bt, sl, 6, SCALE, W, True), 6)
+
+
+@pytest.mark.parametrize("n", [3, 12])
+@torch.inference_mode()
+def test_deterministic_and_graph_replay(n):
+    require_gfx950()
+    ql, seqs = 6, [150000 + 11 * i for i in range(n)]
     q, kv, bt, sl = make_batch(seqs, ql, seed=5)
     a, b = run(q, kv, bt, sl, ql), run(q, kv, bt, sl, ql)
     assert torch.equal(a, b)
@@ -100,10 +114,11 @@ def test_deterministic_and_graph_replay():
     assert torch.equal(out, run(q, kv, bt, sl, ql))
 
 
+@pytest.mark.parametrize("max_reqs", [4, 64])
 @torch.inference_mode()
-def test_no_compile_after_warmup(monkeypatch):
+def test_no_compile_after_warmup(monkeypatch, max_reqs):
     require_gfx950()
-    warmup_swa_draft_block_bf16kv(torch.device("cuda"), ql=6, window=W, block_size=PAGE, max_reqs=64)
+    warmup_swa_draft_block_bf16kv(torch.device("cuda"), ql=6, window=W, block_size=PAGE, max_reqs=max_reqs)
     compiled = []
     real = flyc.compile
 
@@ -112,7 +127,7 @@ def test_no_compile_after_warmup(monkeypatch):
         return real(fn, *args, **kwargs)
 
     monkeypatch.setattr(flyc, "compile", counting)
-    for n in (1, 3, 5, 9, 17, 33, 64):
+    for n in (n for n in (1, 3, 5, 9, 17, 33, 64) if n <= max_reqs):
         q, kv, bt, sl = make_batch([40000] * n, 6, seed=n)
         run(q, kv, bt, sl, 6)
     assert not compiled, compiled

@@ -45,8 +45,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--k", type=int, default=6)
     ap.add_argument("--sweep", action="store_true")
+    ap.add_argument("--page", type=int, default=PAGE)
     ap.add_argument("n", type=int, nargs="*", default=[1, 2, 4, 8, 16, 32])
     a = ap.parse_args()
+    globals()["PAGE"] = a.page
     from vllm.v1.attention.ops.triton_unified_attention import unified_attention
 
     dev = torch.device("cuda")
