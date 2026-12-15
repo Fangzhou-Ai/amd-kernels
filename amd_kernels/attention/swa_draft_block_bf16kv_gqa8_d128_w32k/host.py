@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from . import kernel as _kernel
+from . import lds_merge as _merge
 
 MAX_QL = 8
 MAX_SPLITS = 32
@@ -32,6 +33,46 @@ def _main(ql, splits, window, causal, block_size):
 @functools.cache
 def _combine(ql, splits):
     return _kernel.compile_combine(ql, splits)
+
+
+# Up to this many requests lds_merge.py is faster (benchmark_draft_block.py, pages 32 and 64); from 12 kernel.py is.
+MERGE_MAX_REQS = 8
+MERGE_COMBINE = None  # (heads per combine workgroup, slot loads per thread at once), for sweeps
+
+
+def merge_combine_cfg(num_reqs: int) -> tuple[int, int]:
+    if MERGE_COMBINE:
+        return MERGE_COMBINE
+    return (1, 16) if num_reqs <= 2 else (2, 8)
+
+
+@functools.cache
+def _merge_main(ql, window, causal, block_size):
+    return _merge.compile_main(ql, window, causal, block_size)
+
+
+@functools.cache
+def _merge_combine(ql, heads, loads):
+    return _merge.compile_combine(ql, heads, loads)
+
+
+@functools.cache
+def _merge_partials(device: torch.device) -> torch.Tensor:
+    return torch.empty(_cu_count(device) * _merge.part_floats(MAX_QL) + 2 * _merge.MAX_REQS, dtype=torch.float32,
+                       device=device)
+
+
+def _swa_draft_merge(q, kv_cache, block_table, seq_lens, ql, sm_scale, window, causal, output):
+    num_reqs = seq_lens.shape[0]
+    G = _cu_count(q.device)
+    part = _merge_partials(q.device)
+    c = float(np.float32(sm_scale) * np.float32(_kernel.LOG2E))
+    stream = torch.cuda.current_stream(q.device)
+    _run(_merge_main(ql, window, causal, kv_cache.shape[2]), q.data_ptr(), kv_cache.data_ptr(), block_table.data_ptr(),
+         seq_lens.data_ptr(), part.data_ptr(), part.numel() * 4, num_reqs, G, block_table.stride(0),
+         kv_cache.stride(0) * 2, c, stream)
+    _run(_merge_combine(ql, *merge_combine_cfg(num_reqs)), seq_lens.data_ptr(), part.data_ptr(),
+         part.numel() * 4, output.data_ptr(), num_reqs, G, stream)
 
 
 @functools.cache
@@ -79,6 +120,11 @@ def swa_draft_block_bf16kv(
     assert kv_cache.stride(2) == 256 and kv_cache.stride(3) == 1
     assert block_table.dtype == torch.int32 and seq_lens.dtype == torch.int32
     assert 1 <= ql <= MAX_QL and num_reqs <= MAX_REQS and output.is_contiguous()
+    if num_reqs == 0:
+        return
+    if splits is None and num_reqs <= MERGE_MAX_REQS:
+        _swa_draft_merge(q, kv_cache, block_table, seq_lens, ql, sm_scale, window, causal, output)
+        return
     if splits is None:
         splits = plan_splits(num_reqs, _cu_count(q.device))
     splits = max(splits, min_splits(window))
@@ -96,8 +142,8 @@ def swa_draft_block_bf16kv(
 
 def warmup_swa_draft_block_bf16kv(device: torch.device, ql: int, window: int, block_size: int, max_reqs: int,
                              causal: bool = True) -> None:
-    """Compile and run every split variant up to ``max_reqs`` requests (before graph capture) and allocate the
-    partials."""
+    """Compile and run every split and merge variant up to ``max_reqs`` requests (before graph capture) and allocate
+    the partials."""
     cus = _cu_count(device)
     splits = sorted({plan_splits(n, cus) for n in range(1, max_reqs + 1)})
     q = torch.zeros(ql, 8, 128, dtype=torch.bfloat16, device=device)
@@ -107,4 +153,8 @@ def warmup_swa_draft_block_bf16kv(device: torch.device, ql: int, window: int, bl
     out = torch.empty_like(q)
     for s in splits:
         swa_draft_block_bf16kv(q, kv, bt, sl, ql, 1.0, window, causal, out, splits=s)
+    for n in sorted({min(n, max_reqs) for n in (1, MERGE_MAX_REQS)}):
+        qn = torch.zeros(n * ql, 8, 128, dtype=torch.bfloat16, device=device)
+        swa_draft_block_bf16kv(qn, kv, bt.expand(n, 1).contiguous(), sl.expand(n).contiguous(), ql, 1.0, window,
+                               causal, torch.empty_like(qn))
     torch.cuda.synchronize(device)

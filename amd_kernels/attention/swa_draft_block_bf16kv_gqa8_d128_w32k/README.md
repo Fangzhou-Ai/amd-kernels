@@ -7,29 +7,31 @@ The DSpark drafter's attention (Amazon-FMR/Ergo-dspark at TP8: 8 q / 1 KV head p
 (the draft's sliding layers) or not. `q [reqs * ql, 8, 128]` bf16; cache `[pages, 1, page, 256]` bf16 (128 K then 128 V
 per token, the TRITON_ATTN layout), page a multiple of 32; int32 block table and lengths. Requests with
 `seq_len < ql` (graph padding) write nothing. Contract: `reference.py` (bf16 Q/K/V exact, fp32 scores, fp32 online
-softmax, bf16 P, fp32 accumulation, splits merged in split order, bf16 output; cosine >= 0.99998 vs fp64).
+softmax, bf16 P, fp32 accumulation, partials merged in a fixed order, bf16 output; cosine >= 0.99998 vs fp64).
 
 ## Entry points
 
-- `swa_draft_block_bf16kv`: the attention of a step's draft query blocks into bf16; graph safe, deterministic.
-- `warmup_swa_draft_block_bf16kv`: compiles every split variant up to a request count (before capture).
+- `swa_draft_block_bf16kv`: the attention of a step's draft query blocks into bf16; graph safe, deterministic. Up to
+  `MERGE_MAX_REQS` requests it runs `lds_merge.py` (one request per workgroup, every CU on the step's windows, 4 waves
+  merged through LDS, fp32 partials), above that `kernel.py`.
+- `warmup_swa_draft_block_bf16kv`: compiles every variant up to a request count (before capture).
 - `plan_splits` (`host.py`): splits per request count; `decode_reference` / `check_close`: the contract.
 
 ## Performance
 
-One MI355X, graph replay, 5 layers on 5 distinct caches, full 32K windows (~150K contexts), K/V cold (1 GiB read
-between replays), us per layer incl. ~2 us of replay overhead. Baseline: vLLM `unified_attention` as TRITON_ATTN
-launches it on gfx950 (split-KV scratch, 64/16 segments).
+One MI355X, graph replay, 5 layers on 5 distinct caches, full 32K windows (~150K contexts), 32-token pages, K/V
+cold (1 GiB read between replays), us per layer incl. ~2 us of replay overhead. Baseline: vLLM `unified_attention` as
+TRITON_ATTN launches it on gfx950 (split-KV scratch, 64/16 segments).
 
-| k=6, requests | 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32 |
+| k=6, requests | 1 | 2 | 3 | 4 | 8 | 12 | 16 | 32 |
 |---|---|---|---|---|---|---|---|---|
-| Triton | 37.8 | 49.8 | 55.1 | 94.5 | 160.5 | 177.8 | 278.9 | 318.8 |
-| this | 26.7 | 27.6 | 29.2 | 38.7 | 46.7 | 58.3 | 79.4 | 103.4 |
+| Triton | 37.7 | 49.7 | 50.3 | 54.9 | 95.3 | 159.0 | 178.5 | 318.9 |
+| this | 21.8 | 22.0 | 25.3 | 26.8 | 36.9 | 46.3 | 58.9 | 103.6 |
 
-| k=8, requests | 1 | 2 | 4 | 8 | 16 | 32 |
-|---|---|---|---|---|---|---|
-| Triton | 38.5 | 44.8 | 57.2 | 98.0 | 182.9 | 341.8 |
-| this | 30.5 | 31.3 | 32.7 | 41.4 | 61.4 | 107.0 |
+| k=8, requests | 1 | 2 | 3 | 4 | 8 | 12 | 16 | 32 |
+|---|---|---|---|---|---|---|---|---|
+| Triton | 38.4 | 44.9 | 52.4 | 57.2 | 96.9 | 167.1 | 182.5 | 338.6 |
+| this | 23.8 | 24.0 | 26.8 | 28.8 | 39.1 | 48.6 | 61.0 | 106.8 |
 
 ## Tests
 
