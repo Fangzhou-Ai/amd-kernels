@@ -28,8 +28,19 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
     def __init__(self, ctx):
         super().__init__(ctx)
 
-    def _o_pack_2dw(self, v_o, dc, store_group):
+    def _o_pack_2dw(self, v_o, dc, store_group, f16=False):
         r_base = store_group * 4
+        if f16:
+            # split-K partials in fp16 (3 more mantissa bits than bf16; |O| <= max |V|), saturated
+            big = fx.Float32(65504.0)
+
+            def pk(a, b):
+                vals = [fx.maxnumf(fx.minnumf(fx.Float32(x), big), -big) for x in (a, b)]
+                return Vec.from_elements(vals, fx.Float32).to(fx.Float16).bitcast(fx.Int32)[0].ir_value()
+
+            lo = pk(Vec(v_o[dc])[r_base], Vec(v_o[dc])[r_base + 1])
+            hi = pk(Vec(v_o[dc])[r_base + 2], Vec(v_o[dc])[r_base + 3])
+            return lo, hi
         lo = rocdl.cvt_pk_bf16_f32(Vec(v_o[dc])[r_base], Vec(v_o[dc])[r_base + 1])
         hi = rocdl.cvt_pk_bf16_f32(Vec(v_o[dc])[r_base + 2], Vec(v_o[dc])[r_base + 3])
         return lo, hi
@@ -43,10 +54,10 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
         hi_res = llvm.extractvalue(T.i32, swapped, [1])
         return (self.lane_div_32 != 0).select(lo_res, hi_res)
 
-    def _packed_o_128_dwords(self, v_o, dc, g):
+    def _packed_o_128_dwords(self, v_o, dc, g, f16=False):
         is_hi_half = self.lane_div_32 != 0
-        d0_a, d1_a = self._o_pack_2dw(v_o, dc, 2 * g)
-        d0_b, d1_b = self._o_pack_2dw(v_o, dc, 2 * g + 1)
+        d0_a, d1_a = self._o_pack_2dw(v_o, dc, 2 * g, f16)
+        d0_b, d1_b = self._o_pack_2dw(v_o, dc, 2 * g + 1, f16)
         y0_a, y1_a = self._swap_half_partner(d0_a), self._swap_half_partner(d1_a)
         y0_b, y1_b = self._swap_half_partner(d0_b), self._swap_half_partner(d1_b)
         w0 = is_hi_half.select(y0_b, as_mlir_value(d0_a))
@@ -104,7 +115,7 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
                             + (2 * g + self.lane_div_32) * 4
                         )
                         self.ws_store_quad_i32(
-                            self._packed_o_128_dwords(v_o, dc, g),
+                            self._packed_o_128_dwords(v_o, dc, g, f16=True),
                             o_part_row_base + dw_col,
                         )
                 if self.lane < 32:
