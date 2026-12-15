@@ -15,9 +15,10 @@ import functools
 import flydsl.compiler as flyc
 import pytest
 import torch
+
 from amd_kernels.attention import verify_fp8kv, verify_fp8kv_blocker
 from amd_kernels.attention.verify_fp8kv_gqa8_d128 import host
-from amd_kernels.attention.verify_fp8kv_gqa8_d128.reference import D, HG, check_close, verify_reference
+from amd_kernels.attention.verify_fp8kv_gqa8_d128.reference import HG, D, check_close, verify_reference
 
 K_SCALE, V_SCALE = 0.75, 1.25
 SM_SCALE = D**-0.5
@@ -32,6 +33,7 @@ CASES = [
     ("q7_r4_p128", 4, 7, 128, 1, 9000, None),
     ("q9_r2_grid3_long", 2, 9, 32, 0, 40000, 3),
     ("q7_r40_grid1000_short", 40, 7, 32, 0, 200, 1000),
+    ("q7_r3_grid1000", 3, 7, 32, 1, 9000, 1000),
     ("q1_r8", 8, 1, 32, 0, 9000, None),
     ("q4_r8", 8, 4, 32, 1, 9000, None),
 ]
@@ -117,9 +119,28 @@ def test_verify(name, reqs, ql, page, pad, ctx_hi, grid):
 
 
 @torch.inference_mode()
+def test_padding_request_inside_batch():
+    """A padding request (seq_len 0) between live ones: the live requests stay correct, its rows untouched."""
+    require_gfx950()
+    ql = 7
+    pool, bt, seq_lens, q = make_batch(3, ql, 32, 1, 9000, torch.Generator().manual_seed(5))
+    order = torch.tensor([0, 3, 1, 2], device=seq_lens.device)
+    bt, seq_lens = bt[order].contiguous(), seq_lens[order].contiguous()
+    q = q.view(4, ql, HG, D)[order].reshape(4 * ql, HG, D).contiguous()
+    ks, vs = scales()
+    out = torch.full_like(q, float("nan"))
+    verify_fp8kv(q, pool, bt, seq_lens, ql, SM_SCALE, ks, vs, out)
+    torch.cuda.synchronize()
+    ref = verify_reference(q, pool, bt, seq_lens, ql, SM_SCALE, K_SCALE, V_SCALE)
+    for r in (0, 2, 3):
+        check_close(out[r * ql:(r + 1) * ql], ref[r * ql:(r + 1) * ql], f"request {r}")
+    assert torch.isnan(out[ql:2 * ql].float()).all(), "padding rows must stay untouched"
+
+
+@torch.inference_mode()
 def test_warmup_no_compile_after(monkeypatch):
-    """A served query length compiles one partials kernel and one combine per request tier (1-4, 5-16, 17-64):
-    after one call per tier, no request count compiles."""
+    """A served query length compiles the one-request kernel and its combine (1-3 requests) and the equal-range kernel
+    with one combine per tier (4-16, 17-64): after one call per tier, no request count compiles."""
     require_gfx950()
     compiled = []
     real = flyc.compile
