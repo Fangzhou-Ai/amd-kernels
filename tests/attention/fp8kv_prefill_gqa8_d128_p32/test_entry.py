@@ -54,3 +54,35 @@ def test_entry_matches_package(qdtype):
     args[7] = torch.empty_like(args[7])
     b = direct(*args)
     assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU for available()")
+def test_blocker_new_kv():
+    kn = torch.zeros(64, 1, 128, dtype=torch.bfloat16, device="cuda")
+    assert fp8kv_prefill_blocker(*_args("cuda"), k_new=kn, v_new=kn) is None
+    qkv = torch.zeros(64, 1280, dtype=torch.bfloat16, device="cuda")
+    ks = qkv[:, 1024:1152].unsqueeze(1)
+    assert fp8kv_prefill_blocker(*_args("cuda"), k_new=ks, v_new=qkv[:, 1152:].unsqueeze(1)) is None
+    assert "go together" in fp8kv_prefill_blocker(*_args("cuda"), k_new=kn)
+    assert "bf16 queries only" in fp8kv_prefill_blocker(*_args("cuda", qdtype=FP8), k_new=kn, v_new=kn)
+    assert "k_new" in fp8kv_prefill_blocker(*_args("cuda"), k_new=kn.float(), v_new=kn)
+    assert "v_new" in fp8kv_prefill_blocker(*_args("cuda"), k_new=kn, v_new=qkv[:, 1:129].unsqueeze(1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="gfx950")
+def test_entry_matches_package_new_kv():
+    from amd_kernels.attention.fp8kv_prefill_bf16mfma_gqa8_d128_p32 import fp8kv_prefill as direct
+
+    args = list(_args("cuda"))
+    g = torch.Generator(device="cuda").manual_seed(0)
+    args[0] = torch.randn(64, 8, 128, device="cuda", generator=g).to(torch.bfloat16)
+    args[1] = torch.randn(4, 1, 32, 256, device="cuda", generator=g).to(FP8).view(torch.uint8)
+    args[2] = torch.tensor([[2, 0, 3, 1]], dtype=torch.int32, device="cuda")
+    kn = torch.randn(64, 1, 128, device="cuda", generator=g).to(torch.bfloat16)
+    vn = torch.randn(64, 1, 128, device="cuda", generator=g).to(torch.bfloat16)
+    a = fp8kv_prefill(*args, k_new=kn, v_new=vn).clone()
+    args[7] = torch.empty_like(args[7])
+    b = direct(*args, k_new=kn, v_new=vn)
+    assert torch.equal(a, b)
+    args[7] = torch.empty_like(args[7])
+    assert not torch.equal(a, direct(*args))

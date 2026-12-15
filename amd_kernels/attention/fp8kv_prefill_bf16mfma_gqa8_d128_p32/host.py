@@ -22,12 +22,12 @@ _MIN_TILES_PER_SPLIT = 8
 
 
 @functools.cache
-def _module(splits: int):
+def _module(splits: int, new_kv: bool = False):
     from .kernel import build_fp8kv_prefill_bf16mfma_module
 
     return build_fp8kv_prefill_bf16mfma_module(
         num_heads=H, head_dim=D, num_kv_heads=HKV, rescale_threshold=RESCALE_LOG2, num_kv_splits=splits,
-        block_m=BLOCK_M)
+        block_m=BLOCK_M, new_kv=new_kv)
 
 
 @functools.cache
@@ -52,10 +52,15 @@ def workspace_elems(num_seqs: int, max_seqlen_q: int, splits: int) -> int:
     return dualwave_splitk_workspace_elems(num_seqs, H, max_seqlen_q, splits, head_dim=D) if splits > 1 else 0
 
 
+def v_image_bytes(num_tokens: int, num_seqs: int) -> int:
+    """Bytes of the new tokens' V-image scratch (one 16 KiB image per 64-token tile of each sequence)."""
+    return (num_tokens // BLOCK_N + num_seqs + 1) * BLOCK_N * D * 2
+
+
 def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q: int, max_seqlen_kv: int,
-                  out, q_descale, k_descale, v_descale, softmax_scale: float, *, splits: int | None = None,
-                  workspace=None):
-    """Causal prefill attention of new tokens over their sequence's whole paged FP8 cache (prefix + themselves).
+                  out, q_descale, k_descale, v_descale, softmax_scale: float, *, k_new=None, v_new=None,
+                  splits: int | None = None, workspace=None, v_image=None):
+    """Causal prefill attention of new tokens over their sequence's cached prefix and themselves.
 
     Args:
         q: ``[T, 8, 128]`` bf16 queries of every sequence, packed (``cu_seqlens_q``).
@@ -64,35 +69,49 @@ def fp8kv_prefill(q, kv_cache, block_table, cu_seqlens_q, seq_lens, max_seqlen_q
         max_seqlen_q / max_seqlen_kv: host bounds of the batch (grid and split choice).
         out: ``[T, 8, 128]`` bf16.
         q_descale: None (the queries are bf16). k_descale / v_descale: fp32 ``[1]`` tensors.
+        k_new / v_new: the new tokens' bf16 K and V ``[T, 1, 128]`` (any token stride, packed like q): the
+            new tokens attend to these, and only the prefix (positions below ``seq_len - new``) comes from the
+            cache. None: the new tokens' K/V are read back from the cache (e4m3).
+        workspace / v_image: optional preallocated split-K (fp32) and V-image (``v_image_bytes`` uint8) scratch.
     """
     assert q_descale is None, "bf16 queries take no descale"
+    new_kv = k_new is not None
+    assert new_kv == (v_new is not None), "k_new and v_new go together"
     num_seqs = block_table.shape[0]
     if splits is None:
         splits = plan_splits(num_seqs, max_seqlen_q, max_seqlen_kv, _cu_count(q.device.index))
-    mod = _module(splits)
+    mod = _module(splits, new_kv)
     if splits > 1:
         n = workspace_elems(num_seqs, max_seqlen_q, splits)
         if workspace is None or workspace.numel() < n:
             workspace = torch.empty(n, dtype=torch.float32, device=q.device)
+    extra = {}
+    if new_kv:
+        n = v_image_bytes(q.shape[0], num_seqs)
+        if v_image is None or v_image.numel() * v_image.element_size() < n:
+            v_image = torch.empty(n, dtype=torch.uint8, device=q.device)
+        extra = dict(k_new=k_new.select(1, 0), v_new=v_new.select(1, 0), v_img=v_image)
     # the kernel reads the cache base and page stride only: a one-page view keeps the C-ABI shapes small
     base = kv_cache[:1].reshape(-1)
     mod(q.reshape(-1), base, block_table, out.reshape(-1), num_seqs, max_seqlen_q,
         cu_seqlens_q=cu_seqlens_q, seq_lens_kv=seq_lens, page_stride=kv_cache.stride(0) * kv_cache.element_size(),
         softmax_scale=softmax_scale, q_descale=k_descale, k_descale=k_descale, v_descale=v_descale,
-        workspace=workspace, stream=torch.cuda.current_stream(q.device))
+        workspace=workspace, stream=torch.cuda.current_stream(q.device), **extra)
     return out
 
 
 def warm_up(device) -> None:
-    """Compile every variant (split counts) with one call each."""
+    """Compile every variant (split counts, with and without bf16 new K/V) with one call each."""
     dev = torch.device(device)
     kv = torch.zeros(8, 1, PAGE, 2 * D, dtype=torch.uint8, device=dev)
     bt = torch.zeros(1, 8, dtype=torch.int32, device=dev)
     one = torch.ones(1, dtype=torch.float32, device=dev)
+    lq = 512
+    q = torch.zeros(lq, H, D, dtype=torch.bfloat16, device=dev)
+    kn = torch.zeros(lq, 1, D, dtype=torch.bfloat16, device=dev)
+    cu = torch.tensor([0, lq], dtype=torch.int32, device=dev)
+    sl = torch.tensor([lq], dtype=torch.int32, device=dev)
+    out = torch.empty(lq, H, D, dtype=torch.bfloat16, device=dev)
     for s in SPLITS:
-        lq = 512
-        q = torch.zeros(lq, H, D, dtype=torch.bfloat16, device=dev)
-        cu = torch.tensor([0, lq], dtype=torch.int32, device=dev)
-        sl = torch.tensor([lq], dtype=torch.int32, device=dev)
-        out = torch.empty(lq, H, D, dtype=torch.bfloat16, device=dev)
-        fp8kv_prefill(q, kv, bt, cu, sl, lq, lq, out, None, one, one, D**-0.5, splits=s)
+        for new in (None, kn):
+            fp8kv_prefill(q, kv, bt, cu, sl, lq, lq, out, None, one, one, D**-0.5, k_new=new, v_new=new, splits=s)
