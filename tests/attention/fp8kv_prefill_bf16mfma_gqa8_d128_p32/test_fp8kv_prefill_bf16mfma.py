@@ -146,3 +146,77 @@ def test_deterministic_and_graph_replay():
         assert torch.equal(out, eager)
         ref = fp8kv_prefill_reference(q, kv, bt, cu, sl, one, one, SCALE)
         _check(out, ref, cu)
+
+
+def _new_kv(cu, seed, strided=False):
+    """The new tokens' bf16 K/V [T, 1, 128] (strided: column slices of a packed [T, 1280] qkv-like buffer)."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    T = int(cu[-1])
+    buf = torch.randn(T, 1280 if strided else 2 * D, device="cuda", generator=g).to(torch.bfloat16)
+    k0 = 1024 if strided else 0
+    return buf[:, k0:k0 + D].unsqueeze(1), buf[:, k0 + D:k0 + 2 * D].unsqueeze(1)
+
+
+def _run_new(q, kv, bt, cu, sl, mq, mk, kn, vn, splits=None, descale=(1.0, 1.0), out=None, v_image=None):
+    out = torch.empty(q.shape, dtype=torch.bfloat16, device="cuda") if out is None else out
+    d = [torch.tensor([x], dtype=torch.float32, device="cuda") for x in descale]
+    fp8kv_prefill(q, kv, bt, cu, sl, mq, mk, out, None, *d, SCALE, k_new=kn, v_new=vn, splits=splits,
+                  v_image=v_image)
+    return out
+
+
+@pytest.mark.parametrize("new,prefix", [(64, 0), (2048, 0), (2048, 32768), (2048, 143360), (4096, 143360),
+                                        (8192, 143360), (16384, 0), (16384, 32768)])
+def test_new_kv_single_sequence(new, prefix):
+    """bf16 new K/V: the new tokens attend to them, the prefix comes from the cache (the cache's new-token rows hold
+    unrelated e4m3 values that must not be read)."""
+    q, kv, bt, cu, sl, mq, mk = _problem([(new, prefix)], seed=10)
+    kn, vn = _new_kv(cu, 11)
+    out = _run_new(q, kv, bt, cu, sl, mq, mk, kn, vn)
+    rows = _rows(new, prefix)
+    one = torch.ones(1, device="cuda")
+    ref = fp8kv_prefill_reference(q, kv, bt, cu, sl, one, one, SCALE, rows=rows, k_new=kn, v_new=vn)
+    _check(out, ref, cu, rows)
+
+
+@pytest.mark.parametrize("splits", [1, 2, 4, 8])
+def test_new_kv_ragged_splits_strided(splits):
+    seqs = [(1000, 5000), (2048, 70001), (300, 0), (17, 40000), (2500, 1), (1, 9000), (64, 63), (65, 64), (100, 0), (5, 0)]
+    q, kv, bt, cu, sl, mq, mk = _problem(seqs, seed=12)
+    kn, vn = _new_kv(cu, 13, strided=True)
+    ds = (1.9, 0.45)
+    out = _run_new(q, kv, bt, cu, sl, mq, mk, kn, vn, splits=splits, descale=ds)
+    d = [torch.tensor([x], device="cuda") for x in ds]
+    ref = fp8kv_prefill_reference(q, kv, bt, cu, sl, *d, SCALE, k_new=kn, v_new=vn)
+    _check(out, ref, cu)
+
+
+def test_new_kv_graph_replay():
+    seqs = [(2048, 20000), (512, 3000), (100, 0)]
+    q, kv, bt, cu, sl, mq, mk = _problem(seqs, seed=14)
+    kn, vn = _new_kv(cu, 15, strided=True)
+    one = torch.ones(1, device="cuda")
+    for splits in (1, 4):
+        out = torch.zeros(q.shape, dtype=torch.bfloat16, device="cuda")
+        vimg = torch.empty(64 << 20, dtype=torch.uint8, device="cuda")
+        _run_new(q, kv, bt, cu, sl, mq, mk, kn, vn, splits=splits, out=out, v_image=vimg)
+        first = out.clone()
+        assert torch.equal(first, _run_new(q, kv, bt, cu, sl, mq, mk, kn, vn, splits=splits))
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            fp8kv_prefill(q, kv, bt, cu, sl, mq, mk, out, None, one, one, SCALE, k_new=kn, v_new=vn, splits=splits,
+                          v_image=vimg)
+        q2, kv2, _, _, _, _, _ = _problem(seqs, seed=16)
+        kn2, vn2 = _new_kv(cu, 17)
+        q.copy_(q2)
+        kn.copy_(kn2)
+        vn.copy_(vn2)
+        live = kv != 0x7F
+        kv[live] = kv2[live] & 0xF7
+        out.zero_()
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, _run_new(q, kv, bt, cu, sl, mq, mk, kn, vn, splits=splits))
+        ref = fp8kv_prefill_reference(q, kv, bt, cu, sl, one, one, SCALE, k_new=kn, v_new=vn)
+        _check(out, ref, cu)

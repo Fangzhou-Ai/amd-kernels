@@ -10,6 +10,12 @@ size) is read from q and the layer's cache `[pages, KV heads, page, 2 * d]`: ("b
 change the model's tolerance has to allow). Numerics are the package's `reference.py`; the entry returns the direct
 call's bits.
 
+Keyword-only `k_new` / `v_new` (bf16 queries only): the new tokens' own bf16 K/V `[T, 1, d]`, packed like q (any
+token stride, unit dim stride, 16-byte aligned rows: e.g. the key / value slices of the qkv projection). The new tokens
+then attend to these, and only the prefix (positions below KV length - new tokens) is read from the cache, as in a
+causal attention over the fresh K/V merged with the cached prefix. Without them (the default, unchanged) the new
+tokens' K/V are read back from the cache.
+
 ## Entry points
 
 - `fp8kv_prefill_common.fp8kv_prefill`: the attention; `fp8kv_prefill_blocker` (host checks), `fp8kv_prefill_shapes`.
