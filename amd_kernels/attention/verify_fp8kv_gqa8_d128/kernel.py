@@ -1,52 +1,58 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+
+# Portions adapted from vllm-project/vllm (https://github.com/vllm-project/vllm/pull/74420),
+# vllm/v1/attention/ops/flydsl_kernels/gqa_verify_hd128.py at 7882b8473f:
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Speculative-verify attention of full-attention layers over fp8 K/V pages (gfx950, FlyDSL).
+
+The per-wave chunk loop (direct K / V loads two chunks ahead, V staged in wave-private LDS and read transposed by
+``ds_read_tr8_b64``, the QK / PV MFMA tiling and the rescale threshold) is adapted from ``gqa_verify_hd128`` in
+vllm-project/vllm#74420.
 
 Every request has ``ql`` query positions at the end of its sequence (causal inside the block) and 8 query heads
 per KV head, so its ``8 ql`` query rows share one KV stream. K / V are e4m3 (one per-tensor scale each), stored
 per token as 128 K bytes then 128 V bytes; they are widened to bf16 (exact), bf16 Q, fp32 scores, online softmax
 in fp32 (exp2), P rounded to bf16, fp32 accumulation. The K scale folds into the score scale, the V scale into
-the combine.
+the combine; a partial's normalized O is fp16 (a weighted mean of e4m3 V values, within the fp16 range).
 
 Query columns: an MFMA tile is 16 columns = 2 positions x 8 heads (column n: position 2 j + n // 8 of tile j,
-head n % 8), ``ceil(ql / 2)`` tiles per request; a wave keeps every tile's O^T (fp32) and Q^T in registers. The S^T
-operand layout and the permuted head dims of QK are those of ``swa_decode_fp8kv_gqa16_d128/kernel.py`` with a tile in
-place of a row, so S^T's lanes are P^T's operand.
+head n % 8), ``ceil(ql / 2)`` tiles per request; lane (n, g) of a wave holds column n, head dims 16 dt + 4 g .. + 4
+of O for every d-tile dt.
 
-Data path: each wave streams its chunks (32 tokens = 8 KB) into its own ``stages`` LDS slots by ``buffer_load ... lds``
-(``stages - 1`` chunks in flight, explicit vmcnt waits, past a sequence end the bytes read as zero); 16-byte columns
-are XOR-swizzled by key so the K row reads (``ds_read_b128``) and the V^T reads are bank-conflict free. V^T comes
-transposed out of LDS by ``ds_read_b64_tr_b8`` (lane l of a 16-lane group supplies an 8-byte row, lane i receives
-byte i % 8 of the rows of lanes 2 j + i // 8). Softmax keeps P against the running max as it is and only takes a
-chunk's max (rescaling O) when some lane's P sum passes 2^8 (or on the first chunk).
-
-Work: the requests' 32-key chunks, concatenated, are cut into ``G`` equal ranges (one per workgroup, computed on
-device from ``seq_lens``), so a workgroup's time tracks the total KV bytes, not the longest request. A range
-holds segments of one or more requests; inside a segment chunk c goes to wave c mod 4. A segment's 4 waves merge
-through LDS and leave the segment's normalized O and log2-sum-exp per column in partial slot ``wg + request``;
-``combine`` merges a request's slots in workgroup order (deterministic).
+Work: every workgroup serves one request. The ``G`` workgroups (one per CU) are shared out in proportion to the
+requests' chunk pairs (``_balance``, computed on device from ``seq_lens``), so a request's time tracks its KV bytes
+over its share of the CUs. A workgroup's range is split into 4 contiguous runs of whole chunk pairs, one per wave;
+each wave keeps the next two chunks' K / V loads in flight while it computes the current pair. The 4 waves merge
+through LDS and leave the range's normalized O (fp16 rows) and log2-sum-exp in partial slot ``wg``; ``combine``
+merges a request's slots in workgroup order (deterministic).
 """
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from amd_kernels.common import buffer_ops
 from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import llvm as _llvm
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import arith, range_constexpr
+from flydsl.expr import math as fmath
 from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from amd_kernels.common import buffer_ops
+
 from . import CH, MAX_QL
 
 D = 128
+HD2 = D // 2
 HG = 8  # query heads per KV head
-NC = 16  # MFMA columns per tile: 2 positions x 8 heads
 TOK_B = 2 * D
 NDT = D // 16
-NKS = D // 32
 NW = 4
+NS = 2  # chunks per loop step
+RESCALE = 8.0  # log2 headroom before the running max is raised
+M_INIT = -1.0e30
 LOG2E = 1.4426950409
 PRELOAD_HINTS = {
     "llvm_options": {
@@ -61,8 +67,9 @@ def tiles(ql: int) -> int:
 
 
 def part_floats(ql: int) -> int:
-    """fp32 per partial slot: O (tiles x NDT x 64 lanes x 4) then the log2-sum-exp (tiles x 16)."""
-    return tiles(ql) * (NDT * 64 * 4 + NC)
+    """Dwords per partial slot: normalized O rows in fp16 ([ql][8 heads][128]) then the log2-sum-exp in fp32
+    ([ql][8 heads])."""
+    return ql * HG * (D // 2 + 1)
 
 
 def _global_i32_ptr(addr_i64):
@@ -105,29 +112,8 @@ def _pk_bf16(a, b):
     return fx.Int32(Vec.from_elements([fx.Float32(a), fx.Float32(b)], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0])
 
 
-def _mfma(a4, b4, acc):
-    """v_mfma_f32_16x16x32_bf16: lane (i, q) gives A[i][8q:8q+8], B[8q:8q+8][i], gets D[4q + e][i]."""
-    a = Vec(a4).bitcast(fx.BFloat16)
-    b = Vec(b4).bitcast(fx.BFloat16)
-    return Vec(fx.rocdl.mfma_f32_16x16x32_bf16(Vec.make_type(4, fx.Float32), [a, b, acc, 0, 0, 0]))
-
-
 def _exp2(x):
     return fx.Float32(fx.rocdl.exp2(fx.Float32.ir_type, fx.Float32(x).ir_value()))
-
-
-def _bf16x2_e4m3(word, hi):
-    return Vec(
-        fx.rocdl.cvt_scalef32_pk_bf16_fp8(
-            Vec.make_type(2, fx.BFloat16), fx.as_ir_value(fx.Int32(word)), fx.as_ir_value(fx.Float32(1.0)), hi
-        )
-    ).bitcast(fx.Int32)[0]
-
-
-def _bf16x8_e4m3(lo, hi):
-    return Vec.from_elements(
-        [_bf16x2_e4m3(lo, False), _bf16x2_e4m3(lo, True), _bf16x2_e4m3(hi, False), _bf16x2_e4m3(hi, True)], fx.Int32
-    )
 
 
 def _popcount_ballot(pred):
@@ -135,95 +121,121 @@ def _popcount_ballot(pred):
     return fx.Int32(_llvm.call_intrinsic(T.i64, "llvm.ctpop.i64", [fx.as_ir_value(fx.Int64(bits))], [], []))
 
 
-def _work_map(arg_seq, i32_reqs, lane, ql):
-    """Per lane l (request l): its sequence length, chunk count and the exclusive prefix of the counts."""
+def _scan(x, lane):
+    """Inclusive prefix sum over the wave's lanes."""
+    for sh in (1, 2, 4, 8, 16, 32):
+        src = (lane >= sh).select((lane - sh) * 4, fx.Int32(0))
+        got = fx.Int32(fx.rocdl.ds_bpermute(T.i32, fx.as_ir_value(src), fx.as_ir_value(x)))
+        x = x + (lane >= sh).select(got, fx.Int32(0))
+    return x
+
+
+def _balance(arg_seq, i32_reqs, lane, ql, i32_g):
+    """One request per workgroup: per lane l (request l) its sequence length, chunk count, chunk-pair units, workgroup
+    count w (in proportion to the units, at least one each, at most one per unit, ``i32_g`` at most in all) and first
+    workgroup."""
     seq_p = _global_i32_ptr(arg_seq)
     ok = lane < i32_reqs
     s = fx.Int32(seq_p[ok.select(lane, fx.Int32(0))])
     s = ok.select(s, fx.Int32(0))
     nch = (s >= ql).select((s + (CH - 1)) // CH, fx.Int32(0))
-    scan = nch
-    for sh in (1, 2, 4, 8, 16, 32):
-        src = (lane >= sh).select((lane - sh) * 4, fx.Int32(0))
-        got = fx.Int32(fx.rocdl.ds_bpermute(T.i32, fx.as_ir_value(src), fx.as_ir_value(scan)))
-        scan = scan + (lane >= sh).select(got, fx.Int32(0))
-    return s, nch, scan - nch, fx.Int32(fx.rocdl.readlane(T.i32, scan, 63))
+    units = (nch + NS - 1) // NS
+    live = units > 0
+    total = fx.Int32(fx.rocdl.readlane(T.i32, _scan(units, lane), 63))
+    nlive = _popcount_ballot(live)
+    share = ((i32_g - nlive) * units) // (total > 0).select(total, fx.Int32(1))
+    w0 = live.select(share + 1, fx.Int32(0))
+    w0 = (w0 < units).select(w0, units)
+    end0 = _scan(w0, lane)
+    left = i32_g - fx.Int32(fx.rocdl.readlane(T.i32, end0, 63))
+    # the leftover workgroups go one each to the first requests with more units than workgroups
+    room = live & (w0 < units)
+    bits = fx.Int64(fx.rocdl.ballot(T.i64, room))
+    below = fx.Int32(fx.rocdl.mbcnt_hi(T.i32, fx.as_ir_value(fx.Int32(bits >> 32)), fx.as_ir_value(
+        fx.Int32(fx.rocdl.mbcnt_lo(T.i32, fx.as_ir_value(fx.Int32(bits)), fx.as_ir_value(fx.Int32(0)))))))
+    extra = (room & (below < left)).select(fx.Int32(1), fx.Int32(0))
+    wl = w0 + extra
+    start = end0 - w0 + (below < left).select(below, left)
+    return s, nch, units, wl, start
 
 
-_AA = {}
+def _raw(v):
+    return v if isinstance(v, _ir.Value) else v.ir_value()
 
 
-def _alias_scopes():
-    """(DMA scope, read scope): LDS DMA stores and LDS loads never alias for LLVM's waitcnt insertion (the kernel
-    orders them with explicit vmcnt waits) (fp8_dense_mla_decode_h96_kv512/kernel.py)."""
-    ctx = _ir.Context.current
-    key = id(ctx)
-    if key not in _AA:
-        ctx.allow_unregistered_dialects = True
-        m = _ir.Module.parse(
-            '#dom = #llvm.alias_scope_domain<id = distinct[0]<>, description = "lds">\n'
-            '#sw = #llvm.alias_scope<id = distinct[1]<>, domain = #dom, description = "dma">\n'
-            '#sr = #llvm.alias_scope<id = distinct[2]<>, domain = #dom, description = "rd">\n'
-            '"test.op"() {w = [#sw], r = [#sr]} : () -> ()',
-            ctx,
-        )
-        op = m.body.operations[0]
-        _AA.clear()
-        _AA[key] = (op.attributes["w"], op.attributes["r"])
-    return _AA[key]
+def _f32(v):
+    return arith.constant(float(v), type=T.f32)
 
 
-def _lds_llvm_ptr(addr):
-    return fx.to_llvm_ptr(fx.inttoptr(fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(fx.Int32(addr))))
+def _fence():
+    fx.rocdl.sched_barrier(0x78F)
 
 
-def _lds_read(n, addr):
-    w_, r_ = _alias_scopes()
-    return Vec(
-        _llvm.LoadOp(T.vec(n, T.i32), _lds_llvm_ptr(addr), alignment=4 * n, alias_scopes=r_, noalias_scopes=w_).result
-    )
+def _allreduce_groups(x_f32, use_max):
+    """max or sum over lanes L, L^16, L^32, L^48 of an fp32 value."""
+    v = _raw(x_f32)
+    for op in ("permlane32_swap", "permlane16_swap"):
+        bits = arith.bitcast(T.i32, v)
+        pair = _ir.Type.parse("!llvm.struct<(i32, i32)>")
+        sw = getattr(_rocdl, op)(pair, bits, bits, False, True)
+        fa = arith.bitcast(T.f32, _llvm.extractvalue(T.i32, sw, [0]))
+        fb = arith.bitcast(T.f32, _llvm.extractvalue(T.i32, sw, [1]))
+        v = arith.maximumf(fa, fb) if use_max else arith.addf(fa, fb)
+    return v
 
 
-def _lds_tr8(addr):
-    w_, r_ = _alias_scopes()
-    return Vec(_rocdl.ds_read_tr8_b64_(T.vec(2, T.i32), _lds_llvm_ptr(addr), alias_scopes=r_, noalias_scopes=w_))
+def _cvt8(lo_word, hi_word):
+    """Eight e4m3 (two dwords) -> eight bf16."""
+    one = _f32(1.0)
+    parts = []
+    for w in (lo_word, hi_word):
+        for sel in (False, True):
+            pr = _rocdl.cvt_scalef32_pk_bf16_fp8(T.vec(2, T.bf16), _raw(w), one, sel)
+            parts.append(fx.Vector(pr).bitcast(fx.Int32)[0])
+    return _raw(fx.Vector.from_elements(parts, fx.Int32).bitcast(fx.BFloat16))
 
 
-def _dma16(rsrc, lds_addr, voff):
-    """``buffer_load ... lds``: 16 bytes per lane into LDS at ``lds_addr + lane * 16``."""
-    w_, r_ = _alias_scopes()
-    lds = _llvm.IntToPtrOp(_ir.Type.parse("!llvm.ptr<3>"), fx.as_ir_value(fx.Int32(lds_addr)))
-    fx.rocdl.raw_ptr_buffer_load_lds(
-        rsrc, lds.result, fx.Int32(16), fx.Int32(voff), fx.Int32(0), fx.Int32(0), aux=0, alias_scopes=w_,
-        noalias_scopes=r_,
-    )
+def _global_load16(addr):
+    ptr = _llvm.IntToPtrOp(_ir.Type.parse("!llvm.ptr<1>"), _raw(addr)).result
+    return _llvm.LoadOp(T.vec(4, T.i32), ptr, alignment=16).result
 
 
-def _swz(key):
-    """16-byte column swizzle of a staged key row: conflict-free K rows (16 keys 8 a + 4 st + b) and V rows (8 keys
-    8 g + j) for the reads below."""
-    return (key & 3) | ((((key >> 2) ^ (key >> 3)) & 1) << 2) | (((key >> 4) & 1) << 3)
+def _v2(x):
+    return fx.Vector.from_elements([fx.Float32(x), fx.Float32(x)], fx.Float32)
 
 
-def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True):
-    """``ql``: query positions per request (1..10). ``block_size``: tokens per page (a multiple of 32).
-    ``stages``: chunks per wave in LDS (``stages - 1`` in flight while one is computed)."""
-    assert 1 <= ql <= MAX_QL and block_size % CH == 0 and stages >= 2
-    QL, BS, NSTG = ql, block_size, stages
+def _half(vec4, hi):
+    v = fx.Vector(vec4, shape=4, dtype=fx.Float32)
+    return v.shuffle(v, [2, 3] if hi else [0, 1])
+
+
+def _max4(vec):
+    return arith.maximumf(arith.maximumf(_raw(vec[0]), _raw(vec[1])), arith.maximumf(_raw(vec[2]), _raw(vec[3])))
+
+
+def compile_verify(ql: int, block_size: int):
+    """``ql``: query positions per request (1..10). ``block_size``: tokens per page (a multiple of 32)."""
+    assert 1 <= ql <= MAX_QL and block_size % CH == 0
+    QL, BS = ql, block_size
     NT = tiles(QL)
     PF = part_floats(QL)
-    LSE0 = NT * NDT * 64 * 4
-    STALE = stale
-    STALE_BITS = 8
-    QSZ = NT * NKS * 64 * 4
-    STG_B = CH * TOK_B  # one staged chunk
-    name = f"verify_fp8kv_bf16mfma_gqa8_d128_q{QL}_p{BS}_s{NSTG}" + ("_st" if stale else "")
-    assert NW * NDT * 64 * 16 + NW * 2 * 64 * 4 <= NW * NSTG * STG_B
+    LSE0 = QL * HG * D // 2
+    O_END = NDT * NT
+    N_END = O_END + NT
+    T_END = N_END + NT
+    L_END = T_END + NT
+    LOADS = 8  # 16-byte loads per chunk and lane: 4 K, 4 V
+    WAVE_B = 2 * CH * D  # V of two chunks in LDS per wave
+    MRG_B = NW * NDT * 64 * 16 + NW * 2 * 64 * 4
+    QROW_B = D * 2 + 16  # LDS bytes per (position, head) Q row, padded against bank conflicts
+    Q0 = max(NW * WAVE_B, MRG_B)
+    LDS_B = Q0 + QL * HG * QROW_B
+    QITEMS = QL * HG * (D * 2 // 16)  # 16-byte Q pieces per workgroup
+    name = f"verify_fp8kv_bf16mfma_gqa8_d128_q{QL}_p{BS}"
 
     @fx.struct
     class Shared:
-        stg: fx.Array[fx.Int32, NW * NSTG * STG_B // 4, 16]
-        q: fx.Array[fx.Int32, QSZ, 16]
+        v: fx.Array[fx.Int8, LDS_B, 16]
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
     def kernel(
@@ -244,283 +256,302 @@ def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True
         i64_part_bytes: fx.Int64,
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
+        vptr = smem.v.ptr
         tx = fx.thread_idx.x
         wg = fx.block_idx.x
         kvh = fx.block_idx.y
         lane = tx % 64
         w = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
-        n, g = lane % 16, lane // 16
+        li, g = lane % 16, lane // 16
         f32p = fx.PointerType.get(T.f32, address_space=fx.AddressSpace.Global, alignment=4)
-        c = f32_c * fx.Float32(fx.inttoptr(f32p, fx.Int64(arg_ks))[0])
+        c_scale = _raw(f32_c * fx.Float32(fx.inttoptr(f32p, fx.Int64(arg_ks))[0]))
+        c_pair = _v2(c_scale)
+        inv_c = arith.divf(_f32(1.0), c_scale)
         neg_inf = fx.Float32(float("-inf"))
-        zero4 = Vec.filled(4, 0.0, fx.Float32)
-        bt = _global_i32_ptr(arg_bt)
-        stg0 = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.Int32(fx.ptrtoint(smem.stg.ptr))))
-        wstg = stg0 + w * (NSTG * STG_B)
 
-        s_lane, nch_lane, cum_lane, total = _work_map(arg_seq, i32_reqs, lane, QL)
-        lo = (wg * total) // i32_g
-        hi = ((wg + 1) * total) // i32_g
-        end_lane = cum_lane + nch_lane
-        live = lane < i32_reqs
-        i0 = fx.Int32(fx.rocdl.readfirstlane(T.i32, _popcount_ballot(live & (end_lane <= lo))))
-        i1 = fx.Int32(fx.rocdl.readfirstlane(T.i32, _popcount_ballot(live & (cum_lane < hi))))
+        s_lane, nch_lane, u_lane, w_lane, st_lane = _balance(arg_seq, i32_reqs, lane, QL, i32_g)
+        # requests (padding ones included, w = 0) that end at or before this workgroup
+        req = fx.Int32(fx.rocdl.readfirstlane(T.i32, _popcount_ballot((lane < i32_reqs) & (st_lane + w_lane <= wg))))
 
-        lds_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
-        q_lds = fx.logical_divide(
-            fx.make_view(fx.recast_iter(fx.Int32, smem.q.ptr), fx.make_layout(QSZ, 1)), fx.make_layout(4, 1)
-        )
-        o_lds = fx.logical_divide(
-            fx.make_view(fx.recast_iter(fx.Int32, smem.stg.ptr), fx.make_layout(NW * NDT * 64 * 4, 1)),
-            fx.make_layout(4, 1),
-        )
-        ml_base = NW * NDT * 64 * 4  # dwords into stg
-        ml = smem.stg.ptr
         qr = buffer_ops.create_buffer_resource_from_addr(
             arg_q, num_records_bytes=fx.Int64(i32_reqs * QL) * fx.Int64(i32_H) * (D * 2)
         )
         pr = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i64_part_bytes)
-        t_col = [fx.Int32(min(2 * j, QL - 1)) + (n // 8) for j in range_constexpr(NT)]
-        t_col = [(t > QL - 1).select(fx.Int32(QL - 1), t) for t in t_col]
-        # DMA: instruction i, lane l -> staged slot (key 4 i + l // 16, column l % 16) <- global column ^ swizzle
-        dma_voff = []
-        for i in range_constexpr(STG_B // 1024):
-            key = 4 * i + lane // 16
-            dma_voff.append(key * TOK_B + ((lane % 16) ^ _swz(key)) * 16)
-        # K rows of the S^T tiles (st): key 8 (n // 4) + 4 st + n % 4, 16 B at dims 64 h + 16 g
-        k_off = []
-        for st in range_constexpr(2):
-            kr = 8 * (n // 4) + 4 * st + n % 4
-            k_off.append([kr * TOK_B + (((4 * h) + g) ^ _swz(kr)) * 16 for h in range_constexpr(2)])
-        # V^T d-tile dt via ds_read_b64_tr_b8: lane l of group g supplies key 8 g + l // 2, V dims 16 dt + 8 (l % 2)
-        vkey = 8 * g + n // 2
-        v_off = [vkey * TOK_B + (((NDT + dt) ^ _swz(vkey)) * 16) + 8 * (n % 2) for dt in range_constexpr(NDT)]
+        btr = buffer_ops.create_buffer_resource_from_addr(arg_bt, num_records_bytes=fx.Int64(0x7FFFFFF0))
+        head = arg_cache + fx.Int64(kvh * i32_head_b)
+        page_b = fx.Int64(i32_page_b)
+        # K: key 16 mt + li of a chunk, dims 64 hh + 16 g .. + 16 (bytes)
+        k_lanes = [head + fx.Int64(li * TOK_B + hh * HD2 + g * 16) for hh in range_constexpr(2)]
+        # V: lane l stages keys lane // 4 + 16 u (permuted so the transposed reads see 8-key runs), 16 B of
+        # dims 64 hh + 16 (l % 4 ^ key bits) .. + 16
+        v_keys = []
+        for u in range_constexpr(2):
+            kp = lane // 4 + 16 * u
+            gp = kp // 8
+            ip = kp % 8
+            v_keys.append((ip < 4).select(gp * 4 + ip, gp * 4 + ip + 12))
+        v_lanes = []
+        for hh in range_constexpr(2):
+            for u in range_constexpr(2):
+                kp = lane // 4 + 16 * u
+                logical = fx.Int32(arith.xori(_raw(lane % 4), _raw((kp // 4) % 4)))
+                v_lanes.append(head + fx.Int64(v_keys[u] * TOK_B + D + hh * HD2 + logical * 16))
+        lds_base = w * WAVE_B
 
-        for seg in range(fx.Index(i0), fx.Index(i1), fx.Index(1)):
-            req = fx.Int32(seg)
+        lds_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
+        o_lds = fx.logical_divide(
+            fx.make_view(fx.recast_iter(fx.Int32, vptr), fx.make_layout(NW * NDT * 64 * 4, 1)),
+            fx.make_layout(4, 1),
+        )
+        ml_base = NW * NDT * 64 * 4  # dwords
+        ml = fx.recast_iter(fx.Int32, vptr)
+
+        if req < i32_reqs:
             seq_len = fx.Int32(fx.rocdl.readlane(T.i32, s_lane, req))
-            cum = fx.Int32(fx.rocdl.readlane(T.i32, cum_lane, req))
             nch = fx.Int32(fx.rocdl.readlane(T.i32, nch_lane, req))
-            a = (lo > cum).select(lo, cum) - cum
-            e_ = cum + nch
-            b = (hi < e_).select(hi, e_) - cum
-            ctx = seq_len - QL
-            n_my = (b - a > w).select((b - a - w + (NW - 1)) // NW, fx.Int32(0))
-            n_my = fx.Int32(fx.rocdl.readfirstlane(T.i32, n_my))
+            units = fx.Int32(fx.rocdl.readlane(T.i32, u_lane, req))
+            wr = fx.Int32(fx.rocdl.readlane(T.i32, w_lane, req))
+            st_r = fx.Int32(fx.rocdl.readlane(T.i32, st_lane, req))
+            idx = wg - st_r
+            # the request's slot range for the combine, after the slots
+            meta = (i32_g * i32_hkv * PF + req * 2) + lane
+            buffer_ops.buffer_store(
+                (lane == 0).select(st_r, wr), pr, meta, mask=(idx == 0) & (kvh == 0) & (w == 0) & (lane < 2)
+            )
+            per_u = units // wr
+            rem = units % wr
+            a = (idx * per_u + (idx < rem).select(idx, rem)) * NS
+            b = a + (per_u + (idx < rem).select(fx.Int32(1), fx.Int32(0))) * NS
+            b = (b < nch).select(b, nch)
             if b > a:
-                bt_row = req * i32_bt_s
+                ctx = seq_len - QL
+                last_page = (seq_len - 1) // BS
+                last_chunk = nch - 1
+                per = ((b - a + NW - 1) // NW + NS - 1) // NS * NS
+                begin = a + w * per
+                begin = (begin < b).select(begin, b)
+                end = begin + per
+                end = (end < b).select(end, b)
+                interior = (ctx + 1) // CH
+                interior = (interior < end).select(interior, end)
+                interior = (interior > begin).select(interior, begin)
+                row_base = req * i32_bt_s
 
-                def pages(blk64):
-                    """Lane l: the page of this wave's chunk 64 blk64 + l (page 0 past the wave's chunks)."""
-                    it_l = blk64 * 64 + lane
-                    ok = it_l < n_my
-                    idx = ((a + w + it_l * NW) * CH) // BS
-                    pgv = fx.Int32(bt[bt_row + ok.select(idx, fx.Int32(0))])
-                    return ok.select(pgv, fx.Int32(0))
+                def col_tok(n):
+                    t = n // HG
+                    return (t < QL - 1).select(t, fx.Int32(QL - 1))
 
-                def dma_chunk(it, pv):
-                    """Chunk ``it`` of this wave into its stage ``it % NSTG`` (past the wave's chunks: no bytes)."""
-                    ok = it < n_my
-                    itc = ok.select(it, fx.Int32(0))
-                    cc = a + w + itc * NW
-                    pg = fx.Int32(fx.rocdl.readlane(T.i32, pv, it % 64))
-                    tok0 = (cc * CH) % BS
-                    valid = seq_len - cc * CH
-                    valid = (valid > CH).select(fx.Int32(CH), valid)
-                    valid = ok.select(valid, fx.Int32(0))
-                    valid = fx.Int32(fx.rocdl.readfirstlane(T.i32, valid))
-                    rs = buffer_ops.create_buffer_resource_from_addr(
-                        arg_cache + fx.Int64(pg) * fx.Int64(i32_page_b) + fx.Int64(kvh * i32_head_b + tok0 * TOK_B),
-                        num_records_bytes=valid * TOK_B,
-                    )
-                    sb = wstg + (it % NSTG) * STG_B
-                    for i in range_constexpr(STG_B // 1024):
-                        _dma16(rs, sb + i * 1024, dma_voff[i])
+                def page_id(chunk):
+                    p0 = chunk // (BS // CH)
+                    p0 = (p0 < last_page).select(p0, last_page)
+                    return fx.Int32(buffer_ops.buffer_load(btr, row_base + p0, vec_width=1, dtype=fx.Int32))
 
-                # Q^T into LDS: tile j, k-step ks = 2 h + s, lane (n, g): dims 64 h + 16 g + 8 s .. + 8 of column n
-                fx.gpu.barrier()  # the previous segment's LDS reads are done
-                NQI = (NT * NC * 16 + 64 * NW - 1) // (64 * NW)
-                q_items = []
-                for k in range_constexpr(NQI):
-                    item = tx + k * (64 * NW)
-                    j_i = item // (NC * 16)
-                    col = (item // 16) % NC
-                    p = item % 16
-                    t_i = 2 * j_i + col // 8
-                    t_i = (t_i > QL - 1).select(fx.Int32(QL - 1), t_i)
-                    row = req * QL + t_i
-                    qv = fx.Vector(
-                        buffer_ops.buffer_load(
-                            qr, ((row * i32_H + kvh * HG + col % 8) * D + 8 * p) // 2, vec_width=4, dtype=fx.Int32
-                        )
-                    )
-                    q_items.append((item, j_i, col, p, qv))
-                pv0 = pages(fx.Int32(0))
-                pv1 = pages(fx.Int32(1))
-                for k in range_constexpr(NQI):
-                    item, j_i, col, p, qv = q_items[k]
-                    ks_i = 2 * (p // 8) + p % 2
-                    g_i = (p % 8) // 2
-                    if item < NT * NC * 16:
-                        r_q = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                        r_q.store(qv)
-                        fx.copy(lds_atom, r_q, fx.slice(q_lds, (None, (j_i * NKS + ks_i) * 64 + g_i * 16 + col)))
-                for dd in range_constexpr(NSTG - 1):
-                    dma_chunk(fx.Int32(dd), pv0)
-                fx.gpu.barrier()
+                def clamp(chunk):
+                    return (chunk < last_chunk).select(chunk, last_chunk)
 
-                khi = [ctx + t_col[j] + 1 for j in range_constexpr(NT)]
-                full_hi = ctx + 1
+                def issue(chunk_clamped, pid):
+                    base = fx.Int64(pid) * page_b + fx.Int64(((chunk_clamped % (BS // CH)) * CH) * TOK_B)
+                    loads = []
+                    for mt in range_constexpr(2):
+                        for hh in range_constexpr(2):
+                            loads.append(_global_load16(k_lanes[hh] + base + fx.Int64(16 * mt * TOK_B)))
+                    for idx in range_constexpr(4):
+                        loads.append(_global_load16(v_lanes[idx] + base))
+                    return loads
 
-                def q_frag(j, ks):
-                    r_f = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                    fx.copy(lds_atom, fx.slice(q_lds, (None, (j * NKS + ks) * 64 + lane)), r_f)
-                    return Vec(r_f.load())
-
-                q_regs = [[q_frag(j, ks) for ks in range_constexpr(NKS)] for j in range_constexpr(NT)]
-
-                def qk(sb):
-                    """S^T of every tile: value 4 st + e of tile j is key 8 g + 4 st + e of the chunk."""
-                    kraw = []
-                    for st in range_constexpr(2):
-                        for h in range_constexpr(2):
-                            kd = _lds_read(4, sb + k_off[st][h])
-                            kraw += [kd[i] for i in range_constexpr(4)]
-                    s_all = [[zero4, zero4] for _ in range_constexpr(NT)]
-                    for ks in range_constexpr(NKS):
-                        kf = [
-                            _bf16x8_e4m3(
-                                kraw[st * 8 + (ks // 2) * 4 + 2 * (ks % 2)], kraw[st * 8 + (ks // 2) * 4 + 2 * (ks % 2) + 1]
+                def prepare(chunk, loaded, stage, masked):
+                    kraw = loaded[:4]
+                    vraw = loaded[4:]
+                    if fx.const_expr(masked):
+                        zero = fx.full(4, 0, fx.Int32)
+                        vraw_new = []
+                        for hh in range_constexpr(2):
+                            for u in range_constexpr(2):
+                                keep = chunk * CH + v_keys[u] < seq_len
+                                vraw_new.append(
+                                    _raw(keep.select(fx.Vector(vraw[hh * 2 + u], shape=4, dtype=fx.Int32), zero))
+                                )
+                        vraw = vraw_new
+                    vbase = lds_base + stage * (CH * D)
+                    for hh in range_constexpr(2):
+                        for u in range_constexpr(2):
+                            fx.ptr_store(
+                                fx.Vector(vraw[hh * 2 + u], shape=4, dtype=fx.Int32),
+                                vptr + fx.Int64(vbase + hh * (CH * HD2) + u * 1024 + lane * 16),
                             )
-                            for st in range_constexpr(2)
-                        ]
-                        for j in range_constexpr(NT):
-                            s_all[j] = [_mfma(kf[st], q_regs[j][ks], s_all[j][st]) for st in range_constexpr(2)]
-                    return [[s_all[j][i // 4][i % 4] for i in range_constexpr(8)] for j in range_constexpr(NT)]
+                    return kraw, vbase
 
-                def v_frags(sb):
-                    """V^T operands: d-tile dt, lane (n, g): dim 16 dt + n of keys 8 g .. 8 g + 7 (bf16 pairs)."""
-                    vf = []
-                    for dt in range_constexpr(NDT):
-                        r = _lds_tr8(sb + v_off[dt])
-                        vf.append(_bf16x8_e4m3(r[0], r[1]))
-                    return vf
+                def scores(chunk, kraw, masked):
+                    accs = [_raw(fx.full(4, 0.0, fx.Float32)) for _ in range(2 * NT)]
+                    for mt in range_constexpr(2):
+                        for hh in range_constexpr(2):
+                            words = fx.Vector(kraw[mt * 2 + hh], shape=4, dtype=fx.Int32)
+                            ka0 = _cvt8(words[0], words[1])
+                            ka1 = _cvt8(words[2], words[3])
+                            for nt in range_constexpr(NT):
+                                accs[mt * NT + nt] = fx.rocdl.mfma_f32_16x16x32_bf16(
+                                    T.f32x4, [ka0, qf[nt * 4 + hh * 2], accs[mt * NT + nt], 0, 0, 0]
+                                )
+                            for nt in range_constexpr(NT):
+                                accs[mt * NT + nt] = fx.rocdl.mfma_f32_16x16x32_bf16(
+                                    T.f32x4, [ka1, qf[nt * 4 + hh * 2 + 1], accs[mt * NT + nt], 0, 0, 0]
+                                )
+                    s = []
+                    for mt in range_constexpr(2):
+                        for nt in range_constexpr(NT):
+                            sv = fx.Vector(accs[mt * NT + nt], shape=4, dtype=fx.Float32)
+                            if fx.const_expr(masked):
+                                qpos = ctx + col_tok(li + 16 * nt)
+                                elems = []
+                                for j in range_constexpr(4):
+                                    key = chunk * CH + mt * 16 + g * 4 + j
+                                    ok = (key <= qpos) & (chunk < end)
+                                    elems.append(ok.select(sv[j], neg_inf))
+                                sv = fx.Vector.from_elements(elems, fx.Float32)
+                            s.append(sv)
+                    return s
 
-                def exps(a_all, m_ref):
-                    pfs = []
-                    psum = []
-                    for j in range_constexpr(NT):
-                        p = [_exp2(fx.math.fma(x, c, -m_ref[j])) for x in a_all[j]]
-                        ps = p[0]
-                        for i in range_constexpr(1, 8):
-                            ps = ps + p[i]
-                        psum.append(ps)
-                        pfs.append(Vec.from_elements([_pk_bf16(p[2 * i], p[2 * i + 1]) for i in range_constexpr(4)], fx.Int32))
-                    return pfs, psum
+                def finish(chunk, kraw, vbase, o_acc, negm, thr, l_run, masked):
+                    s = scores(chunk, kraw, masked)
+                    lmax = []
+                    need = None
+                    for nt in range_constexpr(NT):
+                        mx = arith.maximumf(_max4(s[nt]), _max4(s[NT + nt]))
+                        lmax.append(mx)
+                        hit = arith.cmpf(arith.CmpFPredicate.OGT, mx, _raw(thr[nt]))
+                        need = hit if need is None else arith.ori(need, hit)
+                    vote = fx.Int64(_rocdl.ballot(T.i64, need))
+                    if vote != fx.Int64(0):
+                        negm_new, thr_new, l_new = [], [], []
+                        o_new = list(o_acc)
+                        for nt in range_constexpr(NT):
+                            mx = _allreduce_groups(lmax[nt], True)
+                            m_old = arith.subf(_f32(0.0), _raw(fx.Vector(negm[nt], shape=2, dtype=fx.Float32)[0]))
+                            mn = arith.maximumf(m_old, arith.mulf(mx, c_scale))
+                            alpha = fx.rocdl.exp2(T.f32, arith.subf(m_old, mn))
+                            negm_new.append(_raw(_v2(arith.subf(_f32(0.0), mn))))
+                            thr_new.append(arith.mulf(arith.addf(mn, _f32(RESCALE)), inv_c))
+                            l_new.append(_raw(fx.Vector(l_run[nt], shape=2, dtype=fx.Float32) * fx.Float32(alpha)))
+                            for dt in range_constexpr(NDT):
+                                o_new[dt * NT + nt] = _raw(
+                                    fx.Vector(o_acc[dt * NT + nt], shape=4, dtype=fx.Float32) * fx.Float32(alpha)
+                                )
+                        negm, thr, l_run, o_acc = negm_new, thr_new, l_new, o_new
 
-                def attend(sb, k0, m_t, l_t, o_t):
-                    a_all = qk(sb)
-                    edge = k0 + CH > full_hi
-                    if edge:
-                        key = k0 + 8 * g
-                        a_all = [
-                            [(key + i < khi[j]).select(a_all[j][i], neg_inf) for i in range_constexpr(8)]
-                            for j in range_constexpr(NT)
-                        ]
-                    if const_expr(STALE):
-                        # P against the running max as it is; a chunk that lifts some lane's P sum past
-                        # 2^STALE_BITS (or the first one) takes the max and rescales O
-                        pfs, psum = exps(a_all, m_t)
-                        hot = (psum[0] > fx.Float32(2.0 ** STALE_BITS)) | (m_t[0] == neg_inf)
-                        for j in range_constexpr(1, NT):
-                            hot = hot | (psum[j] > fx.Float32(2.0 ** STALE_BITS)) | (m_t[j] == neg_inf)
-                        m_n = m_t
-                        if fx.Int64(fx.rocdl.ballot(T.i64, hot)) != fx.Int64(0):
-                            m_n = []
-                            for j in range_constexpr(NT):
-                                mx = a_all[j][0]
-                                for i in range_constexpr(1, 8):
-                                    mx = _maxf_nn(mx, a_all[j][i])
-                                m_n.append(_maxf_nn(m_t[j], _xlane4(mx, _maxf_nn) * c))
-                            m_use = [(m_n[j] == neg_inf).select(fx.Float32(0.0), m_n[j]) for j in range_constexpr(NT)]
-                            alphas = [_exp2(m_t[j] - m_use[j]) for j in range_constexpr(NT)]
-                            o_t = [
-                                [o_t[j][dt] * Vec.filled(4, alphas[j], fx.Float32) for dt in range_constexpr(NDT)]
-                                for j in range_constexpr(NT)
-                            ]
-                            l_t = [l_t[j] * alphas[j] for j in range_constexpr(NT)]
-                            m_n = m_use
-                            pfs, psum = exps(a_all, m_use)
-                    else:
-                        m_n = []
-                        for j in range_constexpr(NT):
-                            mx = a_all[j][0]
-                            for i in range_constexpr(1, 8):
-                                mx = _maxf_nn(mx, a_all[j][i])
-                            m_n.append(_maxf_nn(m_t[j], _xlane4(mx, _maxf_nn) * c))
-                        grew = m_n[0] > m_t[0]
-                        for j in range_constexpr(1, NT):
-                            grew = grew | (m_n[j] > m_t[j])
-                        m_use = [(m_n[j] == neg_inf).select(fx.Float32(0.0), m_n[j]) for j in range_constexpr(NT)]
-                        if fx.Int64(fx.rocdl.ballot(T.i64, grew)) != fx.Int64(0):
-                            alphas = [_exp2(m_t[j] - m_use[j]) for j in range_constexpr(NT)]
-                            o_t = [
-                                [o_t[j][dt] * Vec.filled(4, alphas[j], fx.Float32) for dt in range_constexpr(NDT)]
-                                for j in range_constexpr(NT)
-                            ]
-                            l_t = [l_t[j] * alphas[j] for j in range_constexpr(NT)]
-                        pfs, psum = exps(a_all, m_use)
-                    l_o = [l_t[j] + psum[j] for j in range_constexpr(NT)]
-                    vf = v_frags(sb)
-                    o_o = [[_mfma(vf[dt], pfs[j], o_t[j][dt]) for dt in range_constexpr(NDT)] for j in range_constexpr(NT)]
-                    return m_n, l_o, o_o
+                    pf = []
+                    l_out = []
+                    for nt in range_constexpr(NT):
+                        nm = fx.Vector(negm[nt], shape=2, dtype=fx.Float32)
+                        ps = []
+                        for mt in range_constexpr(2):
+                            for h2 in range_constexpr(2):
+                                z = fx.Vector(
+                                    fmath.fma(_raw(_half(s[mt * NT + nt], h2)), _raw(c_pair), _raw(nm)),
+                                    shape=2,
+                                    dtype=fx.Float32,
+                                )
+                                ps.extend(fx.Float32(fx.rocdl.exp2(T.f32, _raw(z[j]))) for j in range(2))
+                        t = fx.Vector.from_elements(ps[:4], fx.Float32) + fx.Vector.from_elements(ps[4:], fx.Float32)
+                        l_out.append(
+                            _raw(fx.Vector(l_run[nt], shape=2, dtype=fx.Float32) + (_half(t, False) + _half(t, True)))
+                        )
+                        pf.append(_raw(fx.Vector.from_elements(ps, fx.Float32).to(fx.BFloat16)))
 
-                init = [neg_inf for _ in range_constexpr(NT)]
-                init += [fx.Float32(0.0) for _ in range_constexpr(NT)]
-                init += [zero4 for _ in range_constexpr(NT * NDT)]
-                init += [pv0, pv1]
-                n_st = 2 * NT + NT * NDT
-                results = init
-                for it, st_ in range(fx.Index(0), fx.Index(n_my), fx.Index(1), init=[fx.as_ir_value(x) for x in init]):
-                    m_t = [fx.Float32(st_[j]) for j in range_constexpr(NT)]
-                    l_t = [fx.Float32(st_[NT + j]) for j in range_constexpr(NT)]
-                    o_t = [[Vec(st_[2 * NT + j * NDT + dt]) for dt in range_constexpr(NDT)] for j in range_constexpr(NT)]
-                    pv_c = fx.Int32(st_[n_st])
-                    pv_n = fx.Int32(st_[n_st + 1])
-                    it32 = fx.Int32(it)
-                    x = it32 + (NSTG - 1)
-                    if x % 64 == 0:
-                        pv_c = pv_n
-                        pv_n = pages(x // 64 + 1)
-                    dma_chunk(x, pv_c)
-                    # chunk it has landed once only the NSTG - 1 younger chunks' DMAs may be outstanding
-                    fx.rocdl.s_waitcnt(vmcnt=(NSTG - 1) * (STG_B // 1024))
-                    fx.rocdl.sched_barrier(0)
-                    k0 = (a + w + it32 * NW) * CH
-                    m_t, l_t, o_t = attend(wstg + (it32 % NSTG) * STG_B, k0, m_t, l_t, o_t)
-                    state = m_t + l_t + [o for row in o_t for o in row] + [pv_c, pv_n]
-                    results = yield [fx.as_ir_value(x_) for x_ in state]
+                    out = [_raw(x) for x in o_acc]
+                    kp = g * 8 + li // 2
+                    swz = (kp // 4) % 4
+                    for hh in range_constexpr(2):
+                        hbase = vbase + hh * (CH * HD2)
+                        for mt4 in range_constexpr(4):
+                            dt = hh * 4 + mt4
+                            phys = fx.Int32(arith.xori(_raw(fx.Int32(mt4)), _raw(swz)))
+                            addr = hbase + kp * HD2 + phys * 16 + (li % 2) * 8
+                            raw = _rocdl.ds_read_tr8_b64(T.vec(2, T.i32), fx.to_llvm_ptr(vptr + fx.Int64(addr))).result
+                            pair = fx.Vector(raw, shape=2, dtype=fx.Int32)
+                            vf = _cvt8(pair[0], pair[1])
+                            for nt in range_constexpr(NT):
+                                out[dt * NT + nt] = fx.rocdl.mfma_f32_16x16x32_bf16(
+                                    T.f32x4, [vf, pf[nt], out[dt * NT + nt], 0, 0, 0]
+                                )
+                    return out, [_raw(x) for x in negm], [_raw(x) for x in thr], l_out
 
-                # merge the waves through LDS (the stages), tile by tile; wave w merges d-tiles 2 w, 2 w + 1
-                fx.rocdl.s_waitcnt(vmcnt=0)
-                slot = (wg + req) * i32_hkv + kvh
-                pbase = slot * PF
+                def group_step(c0, st, masked):
+                    o_a = list(st[:O_END])
+                    n_a = list(st[O_END:N_END])
+                    t_a = list(st[N_END:T_END])
+                    l_a = list(st[T_END:L_END])
+                    pids = [fx.Int32(x) for x in st[L_END + LOADS * NS : L_END + LOADS * NS + NS]]
+                    nxt = [_raw(page_id(clamp(c0 + 2 * NS + j))) for j in range_constexpr(NS)]
+                    refill = []
+                    for j in range_constexpr(NS):
+                        kraw, vb = prepare(c0 + j, list(st[L_END + LOADS * j : L_END + LOADS * (j + 1)]), j % 2, masked)
+                        refill.extend(issue(clamp(c0 + NS + j), pids[j]))
+                        _fence()
+                        o_a, n_a, t_a, l_a = finish(c0 + j, kraw, vb, o_a, n_a, t_a, l_a, masked)
+                        _fence()
+                    return o_a + n_a + t_a + l_a + refill + nxt
+
+                o0 = [_raw(fx.full(4, 0.0, fx.Float32)) for _ in range(NDT * NT)]
+                n0 = [_raw(_v2(_f32(-M_INIT))) for _ in range(NT)]
+                t0 = [arith.mulf(_f32(M_INIT + RESCALE), inv_c) for _ in range(NT)]
+                l0 = [_raw(fx.full(2, 0.0, fx.Float32)) for _ in range(NT)]
+                ngroups = (interior - begin) // NS
+                mid = begin + ngroups * NS
+                tail_groups = (end - mid + NS - 1) // NS
+                slots0 = []
+                for j in range_constexpr(NS):
+                    cj = clamp(begin + j)
+                    slots0.extend(issue(cj, page_id(cj)))
+                ids0 = [_raw(page_id(clamp(begin + NS + j))) for j in range_constexpr(NS)]
+                qf = []
+                # Q rows (position, head) of this KV head, 16-byte pieces lane-linear into LDS, once per workgroup
+                for k in range_constexpr((QITEMS + 64 * NW - 1) // (64 * NW)):
+                    item = tx + k * (64 * NW)
+                    if fx.const_expr(QITEMS % (64 * NW) == 0) or item < QITEMS:
+                        r_q = item // (D * 2 // 16)
+                        piece = item % (D * 2 // 16)
+                        src = ((req * QL + r_q // HG) * i32_H + kvh * HG + r_q % HG) * D + piece * 8
+                        raw4 = buffer_ops.buffer_load(qr, src // 2, vec_width=4, dtype=fx.Int32)
+                        fx.ptr_store(Vec(raw4), vptr + fx.Int64(Q0 + r_q * QROW_B + piece * 16))
+                fx.gpu.barrier()
+                for nt in range_constexpr(NT):
+                    n = li + 16 * nt
+                    r_q = col_tok(n) * HG + n % HG
+                    for hh in range_constexpr(2):
+                        for ks in range_constexpr(2):
+                            q_off = Q0 + r_q * QROW_B + (hh * HD2 + g * 16 + ks * 8) * 2
+                            raw4 = fx.ptr_load(vptr + fx.Int64(q_off), T.vec(4, T.i32))
+                            qf.append(_raw(Vec(raw4).bitcast(fx.BFloat16)))
+
+                init = o0 + n0 + t0 + l0 + slots0 + ids0
+
+                for gi, st in range(0, ngroups, 1, init=init):  # type: ignore[call-overload]
+                    c0 = begin + fx.Int32(arith.index_cast(T.i32, _raw(gi))) * NS
+                    fin = yield group_step(c0, st, False)
+                for gi, st in range(0, tail_groups, 1, init=list(fin)):  # type: ignore[call-overload]
+                    c0 = mid + fx.Int32(arith.index_cast(T.i32, _raw(gi))) * NS
+                    fin2 = yield group_step(c0, st, True)
+
+                # merge the waves through LDS, tile by tile; wave w merges d-tiles 2 w, 2 w + 1
+                pbase = (wg * i32_hkv + kvh) * PF
                 for j in range_constexpr(NT):
+                    t_j = 2 * j + li // HG
+                    row_j = t_j * HG + li % HG
                     fx.gpu.barrier()
-                    ml[ml_base + (w * 2) * 64 + lane] = _bits(fx.Float32(results[j]))
-                    ml[ml_base + (w * 2 + 1) * 64 + lane] = _bits(fx.Float32(results[NT + j]))
+                    m_w = fx.Float32(fx.Vector(fin2[O_END + j], shape=2, dtype=fx.Float32)[0]) * fx.Float32(-1.0)
+                    l2 = fx.Vector(fin2[T_END + j], shape=2, dtype=fx.Float32)
+                    ml[ml_base + (w * 2) * 64 + lane] = _bits(m_w)
+                    ml[ml_base + (w * 2 + 1) * 64 + lane] = _bits(l2[0] + l2[1])
                     for dt in range_constexpr(NDT):
                         r_w = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                        r_w.store(Vec(results[2 * NT + j * NDT + dt]).bitcast(fx.Int32))
+                        r_w.store(fx.Vector(fin2[dt * NT + j], shape=4, dtype=fx.Float32).bitcast(fx.Int32))
                         fx.copy(lds_atom, r_w, fx.slice(o_lds, (None, (w * NDT + dt) * 64 + lane)))
                     fx.gpu.barrier()
                     ms = [_as_f32(ml[ml_base + (ww * 2) * 64 + lane]) for ww in range_constexpr(NW)]
                     big = ms[0]
                     for ww in range_constexpr(1, NW):
                         big = _maxf_nn(big, ms[ww])
-                    big_raw = big
-                    big = (big == neg_inf).select(fx.Float32(0.0), big)
-                    wt = [fx.Float32(_exp2(ms[ww] - big)) for ww in range_constexpr(NW)]
+                    wt = [_exp2(ms[ww] - big) for ww in range_constexpr(NW)]
                     l_tot = fx.Float32(0.0)
                     for ww in range_constexpr(NW):
                         l_tot = l_tot + _as_f32(ml[ml_base + (ww * 2 + 1) * 64 + lane]) * wt[ww]
@@ -528,20 +559,25 @@ def compile_verify(ql: int, block_size: int, stages: int = 4, stale: bool = True
                     inv = (l_tot > fx.Float32(0.0)).select(fx.Float32(1.0) / l_tot, fx.Float32(0.0))
                     for h2 in range_constexpr(2):
                         dt = 2 * w + h2
-                        acc = zero4
+                        acc = Vec.filled(4, 0.0, fx.Float32)
                         for ww in range_constexpr(NW):
                             r_c = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                             fx.copy(lds_atom, fx.slice(o_lds, (None, (ww * NDT + dt) * 64 + lane)), r_c)
                             acc = acc + Vec(r_c.load()).bitcast(fx.Float32) * Vec.filled(4, wt[ww], fx.Float32)
                         acc = acc * Vec.filled(4, inv, fx.Float32)
-                        buffer_ops.buffer_store(acc.bitcast(fx.Int32), pr, pbase + ((j * NDT + dt) * 64 + lane) * 4)
-                    lse = (l_tot > fx.Float32(0.0)).select(big_raw + fx.math.log2(l_tot), neg_inf)
-                    buffer_ops.buffer_store(_bits(lse), pr, pbase + LSE0 + j * NC + n, mask=(w == 0) & (g == 0))
+                        buffer_ops.buffer_store(
+                            acc.to(fx.Float16).bitcast(fx.Int32), pr, pbase + (row_j * D + 16 * dt + 4 * g) // 2,
+                            mask=t_j < QL,
+                        )
+                    lse = (l_tot > fx.Float32(0.0)).select(big + fx.math.log2(l_tot), neg_inf)
+                    buffer_ops.buffer_store(_bits(lse), pr, pbase + LSE0 + row_j, mask=(w == 0) & (g == 0) & (t_j < QL))
             else:
-                # an empty range inside a request (fewer chunks than workgroups): an empty partial
+                # a request with fewer chunk pairs than workgroups: an empty partial
                 for j in range_constexpr(NT):
+                    t_j = 2 * j + li // HG
                     buffer_ops.buffer_store(
-                        _bits(neg_inf), pr, ((wg + req) * i32_hkv + kvh) * PF + LSE0 + j * NC + n, mask=(w == 0) & (g == 0)
+                        _bits(neg_inf), pr, (wg * i32_hkv + kvh) * PF + LSE0 + t_j * HG + li % HG,
+                        mask=(w == 0) & (g == 0) & (t_j < QL),
                     )
 
     @flyc.jit

@@ -13,6 +13,7 @@ import math
 import random
 
 import torch
+
 from amd_kernels.attention import verify_fp8kv
 
 D, HQ, BS, PAGE = 128, 8, 32, 128
@@ -41,12 +42,13 @@ def make_batch(kv, ctxs, ql, seed):
     g = torch.Generator().manual_seed(seed)
     maxb = (max(math.ceil(s / BS) for s in seq) + 3) // 4 * 4
     bt = torch.zeros((len(seq), maxb), dtype=torch.int32)
-    pages = torch.randperm(kv.shape[0] // 4, generator=g)[: sum(math.ceil(s / PAGE) for s in seq)]
+    per = PAGE // BS
+    pages = torch.randperm(kv.shape[0] // per, generator=g)[: sum(math.ceil(s / PAGE) for s in seq)]
     o = 0
     for i, s in enumerate(seq):
         p = pages[o : o + math.ceil(s / PAGE)]
         o += p.numel()
-        blocks = (p[:, None] * 4 + torch.arange(4)[None, :]).reshape(-1)
+        blocks = (p[:, None] * per + torch.arange(per)[None, :]).reshape(-1)
         bt[i, : blocks.numel()] = blocks.int()
     n = len(seq)
     return dict(
@@ -91,7 +93,9 @@ def main():
     ap.add_argument("--reqs", default="1,2,4,8,16,32")
     ap.add_argument("--iters", type=int, default=50)
     ap.add_argument("--no-baseline", action="store_true")
+    ap.add_argument("--page", type=int, default=PAGE, help="vLLM page size (multiple of 32), as 32-token blocks")
     a = ap.parse_args()
+    globals()["PAGE"] = a.page
     kv = pool(6.0)
     f8 = kv.view(torch.float8_e4m3fn)
     kc, vc = f8[..., :D].transpose(1, 2), f8[..., D:].transpose(1, 2)

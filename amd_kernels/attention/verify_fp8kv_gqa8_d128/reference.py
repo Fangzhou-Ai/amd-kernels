@@ -11,9 +11,9 @@ write nothing.
 
 Where the kernel rounds: K and V widened from e4m3 to bf16 (exact); bf16 Q; ``S = Q K^T`` in fp32 MFMAs,
 ``k_scale * sm_scale * log2(e)`` folded into the fp32 score scale; online softmax in fp32 (exp2); P rounded to bf16 for
-``P V``; fp32 accumulation. Each workgroup's segment leaves its normalized fp32 O and log2-sum-exp; the combine merges
-a request's segments in workgroup order in fp32, applies ``v_scale`` and rounds to bf16 (RNE). Deterministic: the
-same inputs and grid give the same bits (graph replay included).
+``P V``; fp32 accumulation. Each workgroup's segment leaves its normalized O (rounded to fp16) and log2-sum-exp; the
+combine merges a request's segments in workgroup order in fp32, applies ``v_scale`` and rounds to bf16 (RNE).
+Deterministic: the same inputs and grid give the same bits (graph replay included).
 
 ``verify_reference`` computes the attention in fp64 from the exact K / V values. Tolerances (``check_close``) per
 request over its rows: cosine >= ``COS_MIN``, relative L2 <= ``REL_L2_MAX``, elementwise ``atol ATOL, rtol RTOL``.
