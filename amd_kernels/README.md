@@ -156,7 +156,7 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
 
 ## Attention
 
-- [`attention/bf16_qkv_norm_rope_insert_common`](attention/bf16_qkv_norm_rope_insert_common/host.py): the bf16 QKV
+- [`attention/bf16_qkv_norm_rope_insert_common`](attention/bf16_qkv_norm_rope_insert_common/README.md): the bf16 QKV
   projection with q / k norm, RoPE and the K / V insert in one launch (`bf16_qkv_norm_rope_insert`), routed by (N, K).
 - [`attention/bf16_qkv_norm_rope_insert_n1280_k8192_d128`](attention/bf16_qkv_norm_rope_insert_n1280_k8192_d128/README.md):
   Ergo TP8 attention prologue: QKV GEMM (N 1280, K 8192) + q / k RMS norm + interleaved RoPE + bf16 / e4m3 K / V
